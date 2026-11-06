@@ -11,9 +11,8 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt pyinstaller
-      - run: pyinstaller --noconsole --onedir --noconfirm --name SimplePDFReader main.py
-      - run: iscc installer.iss
+      - run: python build.py
       - uses: actions/upload-artifact@v4
         with:
-          name: SimplePDFReader-Setup
-          path: installer_output/SimplePDFReader-Setup.exe
+          name: DAPDFReader-Setup
+          path: installer_output/DAPDFReader-Setup.exe
