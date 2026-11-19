@@ -7,7 +7,7 @@ from pathlib import Path
 import pymupdf
 from PySide6.QtCore import QPointF, QSize, Qt, QTimer
 from PySide6.QtGui import QAction, QActionGroup, QColor, QIcon, QKeySequence
-from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QDialogButtonBox, QDockWidget, QFileDialog,
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDockWidget, QFileDialog,
                                QHBoxLayout, QInputDialog, QLabel, QMainWindow, QMenu, QMessageBox,
                                QProgressDialog, QSpinBox, QStackedWidget, QTabBar, QTabWidget, QToolButton,
                                QVBoxLayout, QWidget)
@@ -32,7 +32,11 @@ class MainWindow(QMainWindow):
         self.store = store
         self.dark = bool(store.get("dark", False))
         self.opts = {"color": tuple(store.get("color", (0.80, 0.07, 0.10))), "width": float(store.get("width", 2.0)),
-                     "hl_color": (1.0, 0.92, 0.2), "snap": bool(store.get("snap", True))}
+                     "hl_color": (1.0, 0.92, 0.2), "snap": bool(store.get("snap", True)),
+                     "text_size": float(store.get("text_size", 12)), "text_color": tuple(store.get("text_color", (0, 0, 0))),
+                     "text_bold": bool(store.get("text_bold", False)), "text_italic": bool(store.get("text_italic", False)),
+                     "stamp_w": float(store.get("stamp_w", 40)), "stamp_angle": float(store.get("stamp_angle", 0)),
+                     "stamp_jitter": float(store.get("stamp_jitter", 6)), "stamp_repeat": bool(store.get("stamp_repeat", True))}
         self.A = {}
         self.icon_actions = []
         self.threads = []
@@ -71,9 +75,11 @@ class MainWindow(QMainWindow):
         self.thumbs, self.bookmarks, self.layers = ThumbPanel(), BookmarkPanel(), LayerPanel()
         self.search, self.history, self.markups = SearchPanel(), HistoryPanel(), MarkupsPanel()
         self.left = self._dock("Navigation", Qt.LeftDockWidgetArea,
-                               [(self.thumbs, "Pages"), (self.bookmarks, "Bookmarks"), (self.layers, "Layers")], 250)
+                               [(self.thumbs, "Pages"), (self.bookmarks, "Bookmarks"), (self.layers, "Layers")], 200)
         self.right = self._dock("Tools", Qt.RightDockWidgetArea,
-                                [(self.search, "Find"), (self.history, "Changes"), (self.markups, "Markups")], 320)
+                                [(self.search, "Find"), (self.history, "Changes"), (self.markups, "Markups")], 260)
+        self.right.hide()
+        self.resizeDocks([self.left], [220], Qt.Horizontal)
         self.all_panels = [self.thumbs, self.bookmarks, self.layers, self.search, self.history, self.markups]
 
         # ---- status bar ----
@@ -167,6 +173,8 @@ class MainWindow(QMainWindow):
         a("images", "To images", "images", self.to_images)
         a("text_extract", "To text", "text_extract", self.to_text)
         a("props", "Properties", "props", self.properties)
+        a("about", "About", "props", self.about)
+        a("translate", "Translate to Arabic", "text_extract", self.translate_sel, None, tip="Translate the selected text (English ⇄ Arabic)")
         a("split", "Split", "split", self.split)
         a("merge", "Merge files", "merge", self.merge)
         a("close", "Close file", "close", lambda: self._close_tab(self.tabs.currentIndex()), "Ctrl+W")
@@ -247,7 +255,7 @@ class MainWindow(QMainWindow):
                           "zoom_in", "zoom_out", "fit_width", "fit_page", "actual", "view_l", "view_r", "night",
                           "first", "prev", "next", "last", "show_nav", "show_bm", "show_layers", "show_hist",
                           "show_mk"] + ["t_" + t for t in TOOLS]
-        self.needs_sel = ["edit_text", "delete_text", "redact", "highlight", "underline", "strike", "hlnote", "copy"]
+        self.needs_sel = ["edit_text", "delete_text", "redact", "highlight", "underline", "strike", "hlnote", "copy", "translate"]
 
     # ------------------------------------------------------------------
     # ribbon
@@ -262,6 +270,7 @@ class MainWindow(QMainWindow):
         t.group("Print & export", A["print"], A["word"], A["images"], A["text_extract"])
         t.group("File", A["split"], A["merge"], A["props"])
         t.group("Close", A["close"], A["exit"])
+        t.group("Help", A["about"])
         # Home
         t = r.add("Home")
         t.group("Undo", A["undo"], A["redo"])
@@ -273,6 +282,7 @@ class MainWindow(QMainWindow):
         t = r.add("Edit")
         t.group("Text", A["edit_text"], A["add_text"], A["delete_text"], A["redact"])
         t.group("Insert", A["insert_image"], A["signature"])
+        t.group("Translate", A["translate"])
         t.group("History", A["undo"], A["redo"], A["show_hist"])
         # Annotate
         t = r.add("Annotate")
@@ -289,6 +299,7 @@ class MainWindow(QMainWindow):
         # Sign & stamp
         t = r.add("Sign && Stamp")
         t.group("Place", A["signature"], A["date_stamp"], A["insert_image"])
+        t.group("Stamp settings", self._stamp_widget())
         # Measure
         t = r.add("Measure")
         t.group("Scale", A["t_calib"], A["ratio"], self._scale_widget())
@@ -424,6 +435,7 @@ class MainWindow(QMainWindow):
         v.selectionChanged.connect(self.update_actions)
         v.toolChanged.connect(self._tool_changed)
         v.message.connect(lambda m: self.statusBar().showMessage(m, 6000))
+        v.stampChanged.connect(self._stamp_sync)
         v.requestNote.connect(self._ask_note)
         v.requestText.connect(self._ask_text)
         v.requestAnnot.connect(self._ask_annot)
@@ -494,6 +506,9 @@ class MainWindow(QMainWindow):
                     return
         for v in self.viewers():
             v.save_state()
+        for k, val in self.opts.items():
+            if k not in ("hl_color",):
+                self.store.set(k, list(val) if isinstance(val, tuple) else val)
         self.home.stop_search()
         self.store.save()
         e.accept()
@@ -798,17 +813,9 @@ class MainWindow(QMainWindow):
     def edit_text(self):
         v = self.need()
         if not v or not v.has_selection():
-            self.statusBar().showMessage("Select the text you want to change (drag over it).", 4000)
+            self.statusBar().showMessage("Select the text you want to change (drag over it, or double-click a word).", 4000)
             return
-        d = dialogs.TextDialog(self, "Edit text", v.selected_text().replace("\n", " "), size=12)
-        d.size.setEnabled(False)
-        d.bold.hide(), d.italic.hide(), d.col.hide()
-        if d.exec() == QDialog.Accepted:
-            t = d.values()["text"]
-            if t:
-                v.edit_selection(t)
-            else:
-                v.delete_selected_text()
+        v.begin_inline_edit()
 
     def delete_text(self):
         v = self.need()
@@ -850,25 +857,37 @@ class MainWindow(QMainWindow):
         v = self.sender()
         m = QMenu(self)
         if v.has_selection():
-            for k in ("copy", "highlight", "underline", "strike", "hlnote", "edit_text", "delete_text", "redact"):
+            m.addAction(self.A["copy"])
+            sel_all = m.addAction("Select all text on this page")
+            m.addSeparator()
+            for k in ("highlight", "underline", "strike", "hlnote"):
                 m.addAction(self.A[k])
             m.addSeparator()
-        t = m.addAction("Add text here…")
+            for k in ("edit_text", "delete_text", "redact"):
+                m.addAction(self.A[k])
+            m.addSeparator()
+            m.addAction(self.A["translate"])
+            find = m.addAction("Find this text in the file")
+            m.addSeparator()
+        else:
+            sel_all = find = None
+        t = m.addAction("Add text here")
         n = m.addAction("Add note here…")
         s = m.addAction("Place signature / stamp…")
         pick = m.exec(gpos)
+        if pick is None:
+            return
         if pick == t:
-            self._ask_text(idx, pt) if False else self._ctx_text(v, idx, pt)
+            v.begin_inline_add(idx, pt)
         elif pick == n:
             self._ctx_note(v, idx, pt)
         elif pick == s:
             self.stamp_library()
-
-    def _ctx_text(self, v, idx, pt):
-        d = dialogs.TextDialog(self, "Add text", "", size=12, color=(0, 0, 0))
-        if d.exec() == QDialog.Accepted and d.values()["text"]:
-            x = d.values()
-            v.add_text(idx, pt, x["text"], x["size"], x["color"], x["bold"], x["italic"])
+        elif pick == sel_all:
+            v.select_all_page(idx)
+        elif pick == find:
+            self.focus_find()
+            self.search.go()
 
     def _ctx_note(self, v, idx, pt):
         d = dialogs.TextDialog(self, "Note", "", note=True)
@@ -895,6 +914,74 @@ class MainWindow(QMainWindow):
         d = dialogs.StampLibrary(self)
         if d.exec() == QDialog.Accepted and d.chosen:
             v.begin_place_image(*d.chosen)
+
+    def _stamp_widget(self):
+        w = QWidget()
+        g = QVBoxLayout(w)
+        g.setContentsMargins(0, 2, 0, 0)
+        g.setSpacing(2)
+        o = self.opts
+        self.st_w = QSpinBox()
+        self.st_w.setRange(5, 400)
+        self.st_w.setSuffix(" mm")
+        self.st_w.setValue(int(o["stamp_w"]))
+        self.st_a = QSpinBox()
+        self.st_a.setRange(-180, 180)
+        self.st_a.setSuffix(" °")
+        self.st_a.setValue(int(o["stamp_angle"]))
+        self.st_j = QSpinBox()
+        self.st_j.setRange(0, 90)
+        self.st_j.setPrefix("± ")
+        self.st_j.setSuffix(" °")
+        self.st_j.setValue(int(o["stamp_jitter"]))
+        self.st_r = QCheckBox("Keep stamping (Esc to stop)")
+        self.st_r.setChecked(o["stamp_repeat"])
+        for lab, wd in (("Width", self.st_w), ("Rotation", self.st_a), ("Random", self.st_j)):
+            row = QHBoxLayout()
+            l = QLabel(lab)
+            l.setFixedWidth(52)
+            row.addWidget(l)
+            row.addWidget(wd)
+            g.addLayout(row)
+            wd.valueChanged.connect(self._stamp_changed)
+        g.addWidget(self.st_r)
+        self.st_r.toggled.connect(self._stamp_changed)
+        return w
+
+    def _stamp_changed(self, *_):
+        o = self.opts
+        o["stamp_w"], o["stamp_angle"] = float(self.st_w.value()), float(self.st_a.value())
+        o["stamp_jitter"], o["stamp_repeat"] = float(self.st_j.value()), self.st_r.isChecked()
+        v = self.cur()
+        if v:
+            v.new_angle()
+            for p in v.pages:
+                p.update()
+
+    def _stamp_sync(self):
+        """Keys + - [ ] in the viewer changed the stamp: show it in the ribbon."""
+        o = self.opts
+        for wd, val in ((self.st_w, int(round(o["stamp_w"]))), (self.st_a, int(round(o["stamp_angle"])))):
+            wd.blockSignals(True)
+            wd.setValue(val)
+            wd.blockSignals(False)
+
+    def about(self):
+        dialogs.AboutDialog(self, (DARK if self.dark else LIGHT)["logo"]).exec()
+
+    def translate_sel(self):
+        v = self.need()
+        if not v or not v.has_selection():
+            self.statusBar().showMessage("Select the text to translate first.", 4000)
+            return
+        text = v.selected_text().replace("\n", " ").strip()
+        d = dialogs.TranslateDialog(self, text, can_replace=len(text) < 600, store=self.store)
+        r = d.exec()
+        if r == dialogs.TranslateDialog.REPLACE and d.result:
+            v.edit_selection(d.result)
+        elif r == dialogs.TranslateDialog.NOTE and d.result:
+            idx, rects = v.selection_rects(view=True)
+            v.add_note(idx, QPointF(rects[0].x0, rects[0].y0), d.result)
 
     def date_stamp(self):
         v = self.need()
@@ -1016,7 +1103,7 @@ def main():
     app.setStyle("Fusion")
     store = Store()
     w = MainWindow(store)
-    w.show()
+    w.showMaximized()
     for arg in sys.argv[1:]:
         if arg.lower().endswith(".pdf") and os.path.isfile(arg):
             w.open_path(arg)

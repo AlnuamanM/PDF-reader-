@@ -3,6 +3,7 @@ measurements, markup/editing operations and the undo history."""
 import html
 import math
 import os
+import random
 import re
 import time
 import uuid
@@ -13,10 +14,11 @@ from pathlib import Path
 import pymupdf
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (QColor, QImage, QKeySequence, QPainter, QPainterPath, QPen,
-                           QPixmap, QPolygonF)
+                           QPixmap, QPolygonF, QTransform)
 from PySide6.QtWidgets import (QApplication, QInputDialog, QLineEdit, QScrollArea, QWidget)
 
 import engineering as eng
+from inline import InlineEditor
 from brand import DARK, LIGHT
 from util import APP_NAME, is_rtl
 
@@ -28,7 +30,7 @@ MAX_UNDO_BYTES = 400 * 1024 * 1024
 MEASURE_TAG = "DA-M"
 LABEL_TAG = "DA-ML"
 
-DRAG_TOOLS = {"rect", "ellipse", "line", "arrow", "image", "calib"}
+DRAG_TOOLS = {"rect", "ellipse", "line", "arrow", "calib"}
 POLY_TOOLS = {"len", "area"}
 FREE_TOOLS = {"pen", "pen_hl"}
 CLICK_TOOLS = {"note", "text"}
@@ -108,7 +110,8 @@ class PageWidget(QWidget):
             self.viewer.tool_double(self.index, self._pt(e), e)
 
     def contextMenuEvent(self, e):
-        self.viewer.context_requested(self.index, self._pt(e), e.globalPos())
+        z = self.viewer.zoom
+        self.viewer.context_requested(self.index, QPointF(e.pos().x() / z, e.pos().y() / z), e.globalPos())
 
 
 class Viewer(QScrollArea):
@@ -123,6 +126,7 @@ class Viewer(QScrollArea):
     requestContext = Signal(int, QPointF, object)
     requestCalibrate = Signal(int, float)
     layersChanged = Signal()
+    stampChanged = Signal()
 
     def __init__(self, main):
         super().__init__()
@@ -134,7 +138,10 @@ class Viewer(QScrollArea):
         self.rot = 0
         self.night = False
         self.tool = None
-        self.pending_image = None       # (png bytes, aspect w/h) for the 'image' tool
+        self.pending_image = None       # QImage for the 'image' tool (signature / stamp / picture)
+        self.stamp_angle = 0.0
+        self.ghost = None
+        self.inline = None
         self.draft = None
         self.hover = None
         self.snap_pt = None
@@ -201,6 +208,7 @@ class Viewer(QScrollArea):
         return True
 
     def close_doc(self):
+        self.close_inline(False)
         self.save_state()
         for w in self.pages:
             w.deleteLater()
@@ -219,6 +227,7 @@ class Viewer(QScrollArea):
                 "scale_default": self.scale_default, "unit": self.unit})
 
     def _build_pages(self):
+        self.inline = None
         for w in self.pages:
             w.deleteLater()
         self.pages = []
@@ -384,6 +393,8 @@ class Viewer(QScrollArea):
             y += hi + PAGE_GAP
         self.container.setFixedSize(total_w, y)
         self.container.update()
+        if self.inline:
+            self.inline.reposition()
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
@@ -542,6 +553,8 @@ class Viewer(QScrollArea):
         return Qt.IBeamCursor
 
     def set_tool(self, tool):
+        if self.inline:
+            self.close_inline(True)
         tool = tool or None
         if tool == "select":
             tool = None
@@ -587,6 +600,8 @@ class Viewer(QScrollArea):
 
     # -- mouse routing ---------------------------------------------------
     def tool_press(self, idx, pt, e):
+        if self.inline:
+            self.close_inline(True)
         t = self.tool
         if t is None:
             self.sel_begin(idx, pt)
@@ -619,6 +634,11 @@ class Viewer(QScrollArea):
             return
         d = self.draft
         shift = bool(e.modifiers() & Qt.ShiftModifier)
+        if t == "image":
+            self.ghost = (idx, pt.x(), pt.y())
+            for w in self.pages:
+                w.update()
+            return
         if t in POLY_TOOLS:
             last = d["pts"][-1] if d and d["page"] == idx else None
             self.hover = self._snapped(idx, pt, last, shift)
@@ -648,16 +668,20 @@ class Viewer(QScrollArea):
             return
         if t in CLICK_TOOLS:
             self.set_tool(None)
-            (self.requestNote if t == "note" else self.requestText).emit(idx, pt)
+            if t == "note":
+                self.requestNote.emit(idx, pt)
+            else:
+                self.begin_inline_add(idx, pt)
+            return
+        if t == "image":
+            self.commit_image(idx, (pt.x(), pt.y()), None)
             return
         if t in DRAG_TOOLS and d and d["page"] == idx:
             p0, p1 = d["pts"]
             self.draft = None
             self.snap_pt = None
             far = eng.dist(p0, p1) > 3 / self.zoom
-            if t == "image":
-                self.commit_image(idx, p0, p1 if far else None)
-            elif far:
+            if far:
                 if t == "calib":
                     self.requestCalibrate.emit(idx, eng.dist(p0, p1))
                     self._calib_page = idx
@@ -675,6 +699,31 @@ class Viewer(QScrollArea):
     def tool_double(self, idx, pt, e):
         if self.tool in POLY_TOOLS and self.draft:
             self.finish_poly()
+        elif self.tool is None:
+            self.select_word_at(idx, pt)
+
+    def word_at(self, idx, pt, tol=2.0):
+        for n, w in enumerate(self.words(idx)):
+            if w[0] - tol <= pt.x() <= w[2] + tol and w[1] - tol <= pt.y() <= w[3] + tol:
+                return n
+        return None
+
+    def select_word_at(self, idx, pt):
+        n = self.word_at(idx, pt)
+        if n is None:
+            return False
+        self.sel = (idx, n, n)
+        self._anchor_word = (idx, n)
+        self.pages[idx].update()
+        self.selectionChanged.emit()
+        return True
+
+    def select_all_page(self, idx):
+        ws = self.words(idx)
+        if ws:
+            self.sel = (idx, 0, len(ws) - 1)
+            self.pages[idx].update()
+            self.selectionChanged.emit()
 
     def keyPressEvent(self, e):
         if e.matches(QKeySequence.Copy):
@@ -685,6 +734,18 @@ class Viewer(QScrollArea):
             self.draft["pts"].pop()
             if not self.draft["pts"]:
                 self.draft = None
+            for w in self.pages:
+                w.update()
+        elif self.tool == "image" and e.text() in ("+", "=", "-", "_", "[", "]"):
+            o = self.opts()
+            if e.text() in ("+", "="):
+                o["stamp_w"] = min(400.0, o.get("stamp_w", 40.0) * 1.1)
+            elif e.text() in ("-", "_"):
+                o["stamp_w"] = max(5.0, o.get("stamp_w", 40.0) / 1.1)
+            else:
+                o["stamp_angle"] = ((o.get("stamp_angle", 0) + (5 if e.text() == "]" else -5) + 180) % 360) - 180
+            self.new_angle()
+            self.stampChanged.emit()
             for w in self.pages:
                 w.update()
         elif e.key() == Qt.Key_Escape and (self.draft or self.tool):
@@ -704,6 +765,10 @@ class Viewer(QScrollArea):
         if self.tool:
             self.set_tool(None)
             return
+        if self.inline:
+            self.close_inline(True)
+        if not self.has_selection():
+            self.select_word_at(idx, pt)
         self.requestContext.emit(idx, pt, gpos)
 
     def page_clicked(self, idx, pt):
@@ -727,6 +792,14 @@ class Viewer(QScrollArea):
         d = self.draft
         if d and d["page"] == idx:
             self._paint_draft(p, d, z)
+        if self.tool == "image" and self.pending_image is not None and self.ghost and self.ghost[0] == idx:
+            rot, rect = self._stamp_geometry(self.ghost[1], self.ghost[2])
+            p.setOpacity(0.65)
+            p.drawImage(QRectF(rect.x0 * z, rect.y0 * z, rect.width * z, rect.height * z), rot)
+            p.setOpacity(1.0)
+            p.setPen(QPen(QColor("#00A86B"), 1, Qt.DashLine))
+            p.setBrush(Qt.NoBrush)
+            p.drawRect(QRectF(rect.x0 * z, rect.y0 * z, rect.width * z, rect.height * z))
         if self.snap_pt and self.snap_pt[0] == idx:
             x, y = self.snap_pt[1]
             p.setPen(QPen(QColor("#00A86B"), 2))
@@ -1116,31 +1189,51 @@ class Viewer(QScrollArea):
         self.mutate(fn, f"{'Highlighter' if highlighter else 'Pen'} (p.{idx + 1})")
 
     # -- pictures: signatures, stamps, images ---------------------------
-    def begin_place_image(self, png_bytes, aspect):
-        self.pending_image = (png_bytes, aspect)
-        self.set_tool("image")
-        self.message.emit("Click on the page (or drag a box) where it should go. Esc cancels.")
-
-    def commit_image(self, idx, p0, p1):
-        if not self.pending_image:
+    def begin_place_image(self, png_bytes, aspect=None):
+        img = QImage.fromData(png_bytes)
+        if img.isNull():
             return
-        data, aspect = self.pending_image
-        if p1 is None:
-            w = min(160.0, self.page_sizes[idx][0] * 0.35)
-            rect = pymupdf.Rect(p0[0] - w / 2, p0[1] - w / aspect / 2, p0[0] + w / 2, p0[1] + w / aspect / 2)
-        else:
-            w = abs(p1[0] - p0[0])
-            h = w / aspect
-            y0 = p0[1] if p1[1] >= p0[1] else p0[1] - h
-            x0 = min(p0[0], p1[0])
-            rect = pymupdf.Rect(x0, y0, x0 + w, y0 + h)
+        self.pending_image = img.convertToFormat(QImage.Format_ARGB32)
+        self.new_angle()
+        self.ghost = None
+        self.set_tool("image")
+        self.message.emit("Click to stamp. Size/rotation: ribbon, or + - [ ] keys. Esc to finish.")
+
+    def new_angle(self):
+        """Pick the angle for the next stamp: the set angle plus a random wobble, like a real hand stamp."""
+        o = self.opts()
+        j = float(o.get("stamp_jitter", 0))
+        self.stamp_angle = float(o.get("stamp_angle", 0)) + (random.uniform(-j, j) if j else 0.0)
+
+    def _stamp_geometry(self, cx, cy, width_pt=None):
+        """The rotated picture and the page rectangle (view coordinates) it will cover when centred at cx, cy."""
+        img = self.pending_image
+        w_pt = width_pt or float(self.opts().get("stamp_w", 40.0)) / eng.PT_MM
+        rot = img.transformed(QTransform().rotate(self.stamp_angle), Qt.SmoothTransformation) if abs(self.stamp_angle) > 0.05 else img
+        k = w_pt / img.width()
+        rw, rh = rot.width() * k, rot.height() * k
+        return rot, pymupdf.Rect(cx - rw / 2, cy - rh / 2, cx + rw / 2, cy + rh / 2)
+
+    def commit_image(self, idx, p0, p1=None):
+        if self.pending_image is None:
+            return
+        rot, rect = self._stamp_geometry(p0[0], p0[1])
+        from dialogs import png_bytes
+        data = png_bytes(rot)
         rect_un = rect * self.doc[idx].derotation_matrix
         R = self.total_rotation(idx)
-        self.set_tool(None)
+        keep = bool(self.opts().get("stamp_repeat", True))
+        if keep:
+            self.new_angle()
+        else:
+            self.set_tool(None)
+            self.pending_image = None
 
         def fn(doc):
             doc[idx].insert_image(rect_un, stream=data, rotate=R, keep_proportion=True, overlay=True)
         self.mutate(fn, f"Signature / stamp / image (p.{idx + 1})")
+        for w in self.pages:
+            w.update()
 
     # -- text: add, edit, delete, redact --------------------------------
     @staticmethod
@@ -1190,9 +1283,10 @@ class Viewer(QScrollArea):
             self._put_text(doc[idx], box_un, text, size, color, bold, italic, rotate=R)
         self.mutate(fn, f"Add text (p.{idx + 1})")
 
-    def edit_selection(self, new_text):
+    def edit_selection(self, new_text, style=None):
         if not self.has_selection():
             return
+        style = style or {}
         idx, un_rects = self.selection_rects()
         _, view_rects = self.selection_rects(view=True)
         un_union = pymupdf.Rect(min(r.x0 for r in un_rects), min(r.y0 for r in un_rects),
@@ -1214,6 +1308,9 @@ class Viewer(QScrollArea):
         R = self.total_rotation(idx)
 
         def style_and_fill(pg):
+            return self._span_style(pg, un_union)
+
+        def _unused(pg):
             size, color, bold, italic, family = 11.0, (0, 0, 0), False, False, "sans-serif"
             got = False
             for b in pg.get_text("dict", clip=un_union).get("blocks", []):
@@ -1245,6 +1342,10 @@ class Viewer(QScrollArea):
         def fn(doc):
             pg = doc[idx]
             size, color, bold, italic, family, fill = style_and_fill(pg)
+            size = style.get('size', size)
+            color = style.get('color', color)
+            bold = style.get('bold', bold)
+            italic = style.get('italic', italic)
             for r in un_rects:
                 h = min(r.width, r.height) if R in (90, 270) else r.height
                 pad = h * 0.08
@@ -1257,6 +1358,105 @@ class Viewer(QScrollArea):
             self._put_text(pg, box_un, new_text, size, color, bold, italic, family, nowrap=True, rotate=R)
         self._derot_cache = {idx: self.doc[idx].derotation_matrix}
         self.mutate(fn, f"Edit text (p.{idx + 1})")
+
+    @staticmethod
+    def _span_style(pg, un_union):
+        size, color, bold, italic, family = 11.0, (0, 0, 0), False, False, "sans-serif"
+        got = False
+        for b in pg.get_text("dict", clip=un_union).get("blocks", []):
+            for ln in b.get("lines", []):
+                for sp in ln["spans"]:
+                    if not got and sp["text"].strip():
+                        got = True
+                        size = max(4.0, round(sp["size"], 1))
+                        c = sp["color"]
+                        color = (((c >> 16) & 255) / 255, ((c >> 8) & 255) / 255, (c & 255) / 255)
+                        f = sp["flags"]
+                        bold = bool(f & 16) or "bold" in sp["font"].lower()
+                        italic = bool(f & 2) or "italic" in sp["font"].lower()
+                        family = "monospace" if f & 8 else ("serif" if f & 4 else "sans-serif")
+        fill = (1, 1, 1)
+        if pg.rotation == 0:  # match the paper colour (e.g. coloured table cells)
+            try:
+                x = max(pg.mediabox.x0, un_union.x0 - 1)
+                y = max(pg.mediabox.y0, un_union.y0 - 1)
+                px = pg.get_pixmap(clip=pymupdf.Rect(x, y, x + 2, y + 2), alpha=False).pixel(0, 0)
+                fill = tuple(v / 255 for v in px[:3])
+            except Exception:
+                pass
+        return size, color, bold, italic, family, fill
+
+    # -- inline (direct) editing ----------------------------------------
+    def begin_inline_add(self, idx, pt):
+        self.close_inline(True)
+        o = self.opts()
+        style = dict(size=float(o.get("text_size", 12)), color=tuple(o.get("text_color", (0, 0, 0))),
+                     bold=bool(o.get("text_bold", False)), italic=bool(o.get("text_italic", False)),
+                     family="sans-serif")
+        pw = self.page_sizes[idx][0]
+        w = min(280.0, max(120.0, pw - pt.x() - 12))
+        x = min(pt.x(), pw - w - 6) if pt.x() + w > pw - 6 else pt.x()
+        rect = QRectF(max(4.0, x), pt.y(), w, style["size"] * 1.6)
+        self.inline = InlineEditor(self, idx, rect, "", style, "add", (1, 1, 1))
+
+    def begin_inline_edit(self):
+        if not self.has_selection():
+            return False
+        self.close_inline(True)
+        idx, view_rects = self.selection_rects(view=True)
+        _, un_rects = self.selection_rects()
+        un_union = pymupdf.Rect(min(r.x0 for r in un_rects), min(r.y0 for r in un_rects),
+                                max(r.x1 for r in un_rects), max(r.y1 for r in un_rects))
+        union = pymupdf.Rect(min(r.x0 for r in view_rects), min(r.y0 for r in view_rects),
+                             max(r.x1 for r in view_rects), max(r.y1 for r in view_rects))
+        with self._base_rotation():
+            size, color, bold, italic, family, fill = self._span_style(self.doc[idx], un_union)
+        pw = self.page_sizes[idx][0]
+        w = min(max(union.width + 30, 90.0), pw - union.x0 - 6)
+        rect = QRectF(union.x0 - 1, union.y0, max(w, union.width), union.height)
+        text = self.selected_text().replace("\n", " ")
+        style = dict(size=size, color=color, bold=bold, italic=italic, family=family)
+        self.inline = InlineEditor(self, idx, rect, text, style, "edit", fill)
+        self.inline.sel = self.sel
+        return True
+
+    def close_inline(self, commit=False):
+        e = self.inline
+        if e is None:
+            return
+        self.inline = None
+        try:
+            if commit:
+                e.apply()
+        finally:
+            e.hide()
+            e.deleteLater()
+
+    def inline_apply(self, e, text, style, rect):
+        """Called by the editor: write the typed text into the file."""
+        o = self.opts()
+        o["text_size"], o["text_color"] = style["size"], tuple(style["color"])
+        o["text_bold"], o["text_italic"] = style["bold"], style["italic"]
+        text = text.rstrip()
+        if not text.strip():
+            return
+        if e.mode == "edit":
+            self.sel = e.sel
+            self.edit_selection(text, style)
+        else:
+            self.add_text_box(e.idx, rect, text, style)
+
+    def add_text_box(self, idx, rect, text, style):
+        size = style["size"]
+        box = pymupdf.Rect(rect.x(), rect.y(), rect.x() + rect.width() + 2, rect.y() + rect.height() * 1.3 + size)
+        pr = self.doc[idx].rect
+        box = box & pr
+        box_un = box * self.doc[idx].derotation_matrix
+        R = self.total_rotation(idx)
+
+        def fn(doc):
+            self._put_text(doc[idx], box_un, text, size, style["color"], style["bold"], style["italic"], rotate=R)
+        self.mutate(fn, f"Add text (p.{idx + 1})")
 
     def doc_derot(self, idx):
         """Derotation matrix for the screen orientation (valid while a change is being applied)."""

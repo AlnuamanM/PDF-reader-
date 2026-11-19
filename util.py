@@ -9,6 +9,19 @@ from PySide6.QtCore import QStandardPaths
 
 APP_NAME = "D&A PDF reader"
 
+# Shown in Help > About and on the home page. Edit these lines to change the credits.
+CREDITS = {
+    "version": "3.1",
+    "name_en": "Architect Al-Nu'man Munther",
+    "name_ar": "المهندس المعماري النعمان منذر",
+    "title_en": "Engineer &amp; Project Manager",
+    "title_ar": "مهندس ومدير مشاريع",
+    "place_en": "Basra, Iraq",
+    "place_ar": "البصرة، العراق",
+    "phone": "+964 7851990339",
+    "extra": [],          # more lines, e.g. ["name@example.com", "www.example.com"]
+}
+
 
 def app_data():
     p = Path(QStandardPaths.writableLocation(QStandardPaths.AppDataLocation))

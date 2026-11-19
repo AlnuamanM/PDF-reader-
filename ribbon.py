@@ -1,7 +1,7 @@
 """A small ribbon: tabs that hold groups of big and small buttons."""
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QAction
-from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QTabWidget, QToolButton, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QScrollArea, QTabWidget, QToolButton, QVBoxLayout, QWidget)
 
 
 def _button(action, big):
@@ -66,9 +66,15 @@ class Ribbon(QTabWidget):
         super().__init__()
         self.setObjectName("ribbon")
         self.setDocumentMode(True)
-        self.setFixedHeight(142)
+        self.setFixedHeight(156)
 
     def add(self, name):
         t = RibbonTab()
-        self.addTab(t, name)
+        sa = QScrollArea()
+        sa.setWidget(t)
+        sa.setWidgetResizable(True)
+        sa.setFrameShape(QFrame.NoFrame)
+        sa.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        sa.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.addTab(sa, name)
         return t

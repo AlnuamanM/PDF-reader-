@@ -822,3 +822,169 @@ class ConvertThread(QThread):
             self.done.emit(self.dst)
         except Exception as ex:  # noqa: BLE001
             self.failed.emit(str(ex))
+
+
+# --------------------------------------------------------------------------
+# translation
+# --------------------------------------------------------------------------
+_KEEP = []   # running threads must not be garbage collected
+
+
+class TranslateThread(QThread):
+    done = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, text, src, dst, key=None):
+        super().__init__()
+        self.text, self.src, self.dst, self.key = text, src, dst, key
+
+    def run(self):
+        try:
+            import translate
+            self.done.emit(translate.translate(self.text, self.src, self.dst, self.key))
+        except Exception as ex:  # noqa: BLE001
+            self.failed.emit(str(ex))
+
+
+class TranslateDialog(QDialog):
+    REPLACE, NOTE = 10, 11
+
+    def __init__(self, parent, text, can_replace=True, store=None):
+        super().__init__(parent)
+        self.store = store
+        self.setWindowTitle("Translate")
+        self.setMinimumSize(560, 430)
+        self.text = text
+        self.result = ""
+        self.thread_ = None
+        lay = QVBoxLayout(self)
+        row = QHBoxLayout()
+        self.direction = QComboBox()
+        self.direction.addItem("English → Arabic", ("en", "ar"))
+        self.direction.addItem("Arabic → English", ("ar", "en"))
+        if sum(1 for c in text if "؀" <= c <= "ۿ") > len(text) / 3:
+            self.direction.setCurrentIndex(1)
+        self.direction.currentIndexChanged.connect(self.run)
+        row.addWidget(QLabel("Translate:"))
+        row.addWidget(self.direction)
+        row.addStretch()
+        self.b_key = QPushButton("Google API key…")
+        self.b_key.setToolTip("Use the official Google Cloud Translation service with your own key")
+        self.b_key.clicked.connect(self.set_key)
+        row.addWidget(self.b_key)
+        lay.addLayout(row)
+        self.src = QPlainTextEdit(text)
+        self.src.setReadOnly(True)
+        self.dst = QPlainTextEdit()
+        self.dst.setReadOnly(True)
+        f = self.dst.font()
+        f.setPointSize(f.pointSize() + 2)
+        self.dst.setFont(f)
+        lay.addWidget(QLabel("Original"))
+        lay.addWidget(self.src, 1)
+        lay.addWidget(QLabel("Translation"))
+        lay.addWidget(self.dst, 1)
+        self.status = QLabel("")
+        lay.addWidget(self.status)
+        row = QHBoxLayout()
+        self.b_copy = QPushButton("Copy translation")
+        self.b_copy.clicked.connect(lambda: QApplication.clipboard().setText(self.result))
+        self.b_rep = QPushButton("Replace text in file")
+        self.b_rep.clicked.connect(lambda: self.done(self.REPLACE))
+        self.b_rep.setEnabled(False)
+        self.b_note = QPushButton("Add as note")
+        self.b_note.clicked.connect(lambda: self.done(self.NOTE))
+        close = QPushButton("Close")
+        close.clicked.connect(self.reject)
+        for b in (self.b_copy, self.b_rep, self.b_note):
+            b.setEnabled(False)
+            row.addWidget(b)
+        row.addStretch()
+        row.addWidget(close)
+        lay.addLayout(row)
+        self.can_replace = can_replace
+        self.run()
+
+    def run(self):
+        src, dst = self.direction.currentData()
+        self.result = ""
+        self.dst.setPlainText("")
+        self.dst.setLayoutDirection(Qt.RightToLeft if dst == "ar" else Qt.LeftToRight)
+        for b in (self.b_copy, self.b_rep, self.b_note):
+            b.setEnabled(False)
+        self.status.setText("Translating…")
+        key = (self.store.get("google_key") or None) if self.store else None
+        self.status.setText("Translating… (Google API)" if key else "Translating…")
+        th = TranslateThread(self.text, src, dst, key)
+        _KEEP.append(th)
+        th.finished.connect(lambda th=th: _KEEP.remove(th) if th in _KEEP else None)
+        self.thread_ = th
+        th.done.connect(lambda t, th=th: self._done(t, th))
+        th.failed.connect(lambda m, th=th: self._failed(m, th))
+        th.start()
+
+    def set_key(self):
+        if not self.store:
+            return
+        from PySide6.QtWidgets import QInputDialog
+        cur = self.store.get("google_key") or ""
+        k, ok = QInputDialog.getText(self, "Google Cloud Translation",
+                                     "Paste your API key (leave empty to use the free service):",
+                                     QLineEdit.Password, cur)
+        if ok:
+            self.store.set("google_key", k.strip())
+            self.store.save()
+            self.run()
+
+    def _done(self, t, th):
+        if th is not self.thread_:
+            return
+        self.result = t
+        self.dst.setPlainText(t)
+        self.status.setText("")
+        self.b_copy.setEnabled(True)
+        self.b_note.setEnabled(True)
+        self.b_rep.setEnabled(self.can_replace)
+
+    def _failed(self, m, th):
+        if th is self.thread_:
+            self.status.setText(m)
+
+    def done(self, r):
+        self.thread_ = None
+        super().done(r)
+
+
+# --------------------------------------------------------------------------
+# about
+# --------------------------------------------------------------------------
+class AboutDialog(QDialog):
+    def __init__(self, parent, logo):
+        super().__init__(parent)
+        from util import CREDITS
+        from brand import hidpi_pixmap
+        self.setWindowTitle("About " + APP_NAME)
+        self.setMinimumWidth(460)
+        lay = QVBoxLayout(self)
+        lay.setSpacing(8)
+        pic = QLabel()
+        pic.setPixmap(hidpi_pixmap(logo, 70))
+        pic.setAlignment(Qt.AlignCenter)
+        lay.addWidget(pic)
+        t = QLabel(f"<h2 style='margin:0'>{APP_NAME}</h2><div>Version {CREDITS['version']}</div>")
+        t.setAlignment(Qt.AlignCenter)
+        lay.addWidget(t)
+        c = QLabel(
+            f"<div align='center'><p><b>Designed and developed by</b><br>"
+            f"<span style='font-size:15pt'>{CREDITS['name_en']}</span><br>"
+            f"<span style='font-size:15pt'>{CREDITS['name_ar']}</span></p>"
+            f"<p>{CREDITS['title_en']}<br>{CREDITS['title_ar']}<br>{CREDITS['place_en']} — {CREDITS['place_ar']}</p>"
+            f"<p><b>Contact:</b> <span dir='ltr'>{CREDITS['phone']}</span>"
+            + "".join(f"<br>{x}" for x in CREDITS.get("extra", [])) + "</p></div>")
+        c.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        c.setAlignment(Qt.AlignCenter)
+        lay.addWidget(c)
+        bb = QDialogButtonBox(QDialogButtonBox.Close)
+        bb.rejected.connect(self.reject)
+        bb.button(QDialogButtonBox.Close).clicked.connect(self.accept)
+        lay.addWidget(bb)

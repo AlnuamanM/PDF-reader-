@@ -210,6 +210,12 @@ class HomePage(QWidget):
         self.empty = QLabel("No recent files yet.\nOpen a PDF, drag one onto the window, or search above.")
         self.empty.setAlignment(Qt.AlignCenter)
         lay.addWidget(self.empty)
+        from util import CREDITS
+        credit = QLabel(f"{CREDITS['name_en']} · {CREDITS['name_ar']} · {CREDITS['phone']}")
+        credit.setObjectName("hint")
+        credit.setAlignment(Qt.AlignCenter)
+        credit.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        lay.addWidget(credit)
         self.set_theme("logo.png")
         self.refresh_recent()
         self._folders_text()
