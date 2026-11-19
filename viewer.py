@@ -18,6 +18,7 @@ from PySide6.QtGui import (QColor, QImage, QKeySequence, QPainter, QPainterPath,
 from PySide6.QtWidgets import (QApplication, QInputDialog, QLineEdit, QScrollArea, QWidget)
 
 import engineering as eng
+from fontfiles import find_font_file, guess_family
 from inline import InlineEditor
 from brand import DARK, LIGHT
 from util import APP_NAME, is_rtl
@@ -1238,15 +1239,27 @@ class Viewer(QScrollArea):
     # -- text: add, edit, delete, redact --------------------------------
     @staticmethod
     def _put_text(pg, rect, text, size=12, color=(0, 0, 0), bold=False, italic=False, family="sans-serif",
-                  nowrap=False, rotate=0):
+                  nowrap=False, rotate=0, font=None):
+        """font: name of an installed font family to embed (None = built-in generic family)."""
         rtl = is_rtl(text)
+        arch, face = None, ""
+        if font:
+            path = find_font_file(font, bold, italic)
+            if path:
+                try:
+                    arch = pymupdf.Archive()
+                    arch.add(Path(path).read_bytes(), "uf.ttf")
+                    face = '@font-face { font-family: "UF"; src: url(uf.ttf); } '
+                    family, bold, italic = '"UF"', False, False     # the file already is the right variant
+                except Exception:
+                    arch, face = None, ""
         body = html.escape(text).replace("\n", "<br>")
         body = f'<p dir="rtl">{body}</p>' if rtl else f"<p>{body}</p>"
         c = tuple(round(v * 255) for v in color)
-        css = (f"p {{ margin:0; font-size:{size}pt; color: rgb{c}; font-family:{family}; "
+        css = (f"{face}p {{ margin:0; font-size:{size}pt; color: rgb{c}; font-family:{family}; "
                f"font-weight:{'bold' if bold else 'normal'}; font-style:{'italic' if italic else 'normal'}; "
                f"{'white-space:nowrap;' if nowrap else ''} }}")
-        pg.insert_htmlbox(rect, body, css=css, scale_low=0, rotate=rotate)
+        pg.insert_htmlbox(rect, body, css=css, scale_low=0, rotate=rotate, **({'archive': arch} if arch else {}))
 
     def _box_for(self, idx, anchor, text, size, rtl, limit=None):
         """A rectangle (screen orientation) big enough for the new text, grown away from the anchor edge."""
@@ -1283,7 +1296,7 @@ class Viewer(QScrollArea):
             self._put_text(doc[idx], box_un, text, size, color, bold, italic, rotate=R)
         self.mutate(fn, f"Add text (p.{idx + 1})")
 
-    def edit_selection(self, new_text, style=None):
+    def edit_selection(self, new_text, style=None, move_rect=None):
         if not self.has_selection():
             return
         style = style or {}
@@ -1353,9 +1366,16 @@ class Viewer(QScrollArea):
                     pymupdf.Rect(r.x0 + pad, r.y0, r.x1 - pad, r.y1)
                 pg.add_redact_annot(rr, fill=fill)
             pg.apply_redactions(images=0, graphics=0)
-            box = self._box_for(idx, union, new_text, size, rtl, limit)
+            if move_rect is not None:      # the user placed / resized the box by hand
+                box = pymupdf.Rect(move_rect.x(), move_rect.y(), move_rect.x() + move_rect.width() + 2,
+                                   move_rect.y() + move_rect.height() * 1.3 + size) & self.doc[idx].rect
+                wrap = False
+            else:
+                box = self._box_for(idx, union, new_text, size, rtl, limit)
+                wrap = True
             box_un = box * self.doc_derot(idx)
-            self._put_text(pg, box_un, new_text, size, color, bold, italic, family, nowrap=True, rotate=R)
+            self._put_text(pg, box_un, new_text, size, color, bold, italic, family, nowrap=wrap, rotate=R,
+                           font=style.get("font"))
         self._derot_cache = {idx: self.doc[idx].derotation_matrix}
         self.mutate(fn, f"Edit text (p.{idx + 1})")
 
@@ -1392,7 +1412,7 @@ class Viewer(QScrollArea):
         o = self.opts()
         style = dict(size=float(o.get("text_size", 12)), color=tuple(o.get("text_color", (0, 0, 0))),
                      bold=bool(o.get("text_bold", False)), italic=bool(o.get("text_italic", False)),
-                     family="sans-serif")
+                     family="sans-serif", font=o.get("text_font"), font_display=o.get("text_font"))
         pw = self.page_sizes[idx][0]
         w = min(280.0, max(120.0, pw - pt.x() - 12))
         x = min(pt.x(), pw - w - 6) if pt.x() + w > pw - 6 else pt.x()
@@ -1415,7 +1435,16 @@ class Viewer(QScrollArea):
         w = min(max(union.width + 30, 90.0), pw - union.x0 - 6)
         rect = QRectF(union.x0 - 1, union.y0, max(w, union.width), union.height)
         text = self.selected_text().replace("\n", " ")
-        style = dict(size=size, color=color, bold=bold, italic=italic, family=family)
+        from PySide6.QtGui import QFontDatabase
+        with self._base_rotation():
+            fname = ""
+            for b in self.doc[idx].get_text("dict", clip=un_union).get("blocks", []):
+                for ln in b.get("lines", []):
+                    for sp in ln["spans"]:
+                        if not fname and sp["text"].strip():
+                            fname = sp["font"]
+        shown = guess_family(fname, QFontDatabase.families())
+        style = dict(size=size, color=color, bold=bold, italic=italic, family=family, font=None, font_display=shown)
         self.inline = InlineEditor(self, idx, rect, text, style, "edit", fill)
         self.inline.sel = self.sel
         return True
@@ -1437,12 +1466,14 @@ class Viewer(QScrollArea):
         o = self.opts()
         o["text_size"], o["text_color"] = style["size"], tuple(style["color"])
         o["text_bold"], o["text_italic"] = style["bold"], style["italic"]
+        if style.get("font"):
+            o["text_font"] = style["font"]
         text = text.rstrip()
         if not text.strip():
             return
         if e.mode == "edit":
             self.sel = e.sel
-            self.edit_selection(text, style)
+            self.edit_selection(text, style, rect if e.moved else None)
         else:
             self.add_text_box(e.idx, rect, text, style)
 
@@ -1455,7 +1486,8 @@ class Viewer(QScrollArea):
         R = self.total_rotation(idx)
 
         def fn(doc):
-            self._put_text(doc[idx], box_un, text, size, style["color"], style["bold"], style["italic"], rotate=R)
+            self._put_text(doc[idx], box_un, text, size, style["color"], style["bold"], style["italic"], rotate=R,
+                           font=style.get("font"))
         self.mutate(fn, f"Add text (p.{idx + 1})")
 
     def doc_derot(self, idx):

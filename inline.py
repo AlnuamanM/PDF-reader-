@@ -1,8 +1,9 @@
-"""Direct text editing on the page: a text box with a small formatting bar, placed right on the document."""
-from PySide6.QtCore import QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QKeySequence, QShortcut, QTextOption
-from PySide6.QtWidgets import (QColorDialog, QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QSpinBox,
-                               QToolButton, QVBoxLayout)
+"""Direct text editing on the page: a text box with a formatting bar, placed right on the document.
+The box can be moved (Move handle), widened (right edge) and its font / size / colour changed."""
+from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QKeySequence, QShortcut, QTextOption
+from PySide6.QtWidgets import (QColorDialog, QFontComboBox, QFrame, QHBoxLayout, QLabel, QPlainTextEdit,
+                               QPushButton, QSpinBox, QToolButton, QVBoxLayout, QWidget)
 
 from util import is_rtl
 
@@ -13,8 +14,60 @@ def _rgb(c):
     return QColor(int(c[0] * 255), int(c[1] * 255), int(c[2] * 255))
 
 
+class _Handle(QLabel):
+    """Drag this to move the box."""
+
+    def __init__(self, editor):
+        super().__init__("⠿ Move")
+        self.ed = editor
+        self.setCursor(Qt.SizeAllCursor)
+        self.setToolTip("Drag to move the text")
+        self.setStyleSheet("QLabel { background: palette(mid); color: palette(window); padding: 3px 7px; "
+                           "border-radius: 4px; font-weight: 600; }")
+        self._start = None
+
+    def mousePressEvent(self, e):
+        self._start = (e.globalPosition(), QPointF(self.ed.pt.x(), self.ed.pt.y()))
+
+    def mouseMoveEvent(self, e):
+        if self._start:
+            d = e.globalPosition() - self._start[0]
+            z = self.ed.viewer.zoom
+            self.ed.move_to(self._start[1].x() + d.x() / z, self._start[1].y() + d.y() / z)
+
+    def mouseReleaseEvent(self, e):
+        self._start = None
+        self.ed.edit.setFocus()
+
+
+class _Grip(QWidget):
+    """Thin handle on the right edge: drag to change the width of the text box."""
+
+    def __init__(self, editor):
+        super().__init__(editor)
+        self.ed = editor
+        self.setCursor(Qt.SizeHorCursor)
+        self.setToolTip("Drag to change the width")
+        self.setStyleSheet("background: rgba(51,144,255,150);")
+        self.setFixedWidth(7)
+        self._start = None
+
+    def mousePressEvent(self, e):
+        self._start = (e.globalPosition().x(), self.ed.pt.width())
+
+    def mouseMoveEvent(self, e):
+        if self._start:
+            z = self.ed.viewer.zoom
+            self.ed.set_width(self._start[1] + (e.globalPosition().x() - self._start[0]) / z)
+
+    def mouseReleaseEvent(self, e):
+        self._start = None
+        self.ed.edit.setFocus()
+
+
 class InlineEditor(QFrame):
-    BAR_H = 34
+    BAR_H = 36
+    BAR_W = 600
 
     def __init__(self, viewer, idx, rect, text, style, mode, fill):
         super().__init__(viewer.pages[idx])
@@ -23,6 +76,7 @@ class InlineEditor(QFrame):
         self.style = dict(style)
         self.fill = fill or (1, 1, 1)
         self.sel = None
+        self.moved = False                     # the user placed / resized the box by hand
         self.setObjectName("inline")
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -34,11 +88,19 @@ class InlineEditor(QFrame):
         h = QHBoxLayout(bar)
         h.setContentsMargins(6, 2, 6, 2)
         h.setSpacing(4)
-        h.addWidget(QLabel("Size"))
+        h.addWidget(_Handle(self))
+        self.font_box = QFontComboBox()
+        self.font_box.setFixedWidth(170)
+        self.font_box.setToolTip("Font (all fonts installed on this computer)")
+        shown = self.style.get("font") or self.style.get("font_display") or QT_FAMILY.get(self.style.get("family"), "Arial")
+        self.font_box.setCurrentFont(QFont(shown))
+        self.font_box.activated.connect(self._font_picked)      # only when the user chooses one
+        h.addWidget(self.font_box)
         self.size = QSpinBox()
         self.size.setRange(4, 300)
         self.size.setValue(int(round(self.style["size"])))
         self.size.setFixedWidth(56)
+        self.size.setToolTip("Size")
         self.size.valueChanged.connect(self._style_changed)
         h.addWidget(self.size)
         self.bold = QToolButton()
@@ -87,6 +149,7 @@ class InlineEditor(QFrame):
         self.edit.setPlainText(text)
         self.edit.textChanged.connect(self._changed)
         lay.addWidget(self.edit)
+        self.grip = _Grip(self)
 
         QShortcut(QKeySequence("Ctrl+Return"), self, activated=lambda: self.viewer.close_inline(True))
         QShortcut(QKeySequence("Ctrl+Enter"), self, activated=lambda: self.viewer.close_inline(True))
@@ -99,6 +162,11 @@ class InlineEditor(QFrame):
             self.edit.selectAll()
 
     # ---- look ----
+    def _font_picked(self, *_):
+        self.style["font"] = self.font_box.currentFont().family()
+        self._style_changed()
+        self.edit.setFocus()
+
     def _pick_color(self):
         c = QColorDialog.getColor(_rgb(self.style["color"]), self, "Text colour")
         if c.isValid():
@@ -113,7 +181,8 @@ class InlineEditor(QFrame):
         c = _rgb(self.style["color"])
         self.color_btn.setStyleSheet(f"background:{c.name()}; border:1px solid #888; border-radius:4px;")
         z = self.viewer.zoom
-        f = QFont(QT_FAMILY.get(self.style.get("family", "sans-serif"), "Arial"))
+        fam = self.style.get("font") or self.style.get("font_display") or QT_FAMILY.get(self.style.get("family"), "Arial")
+        f = QFont(fam)
         f.setPixelSize(max(6, int(round(self.style["size"] * z))))
         f.setBold(self.style["bold"])
         f.setItalic(self.style["italic"])
@@ -139,24 +208,34 @@ class InlineEditor(QFrame):
         min_h = self.pt.height() * z if self.mode == "edit" else self.style["size"] * 1.5 * z
         self.edit.setFixedHeight(int(max(min_h, h + 4)))
         self.setFixedSize(self.width(), self.BAR_H + self.edit.height())
+        self.grip.setGeometry(self.edit.width() - 7, self.BAR_H, 7, self.edit.height())
+        self.grip.raise_()
+
+    # ---- position ----
+    def move_to(self, x, y):
+        pw, ph = self.viewer.page_sizes[self.idx]
+        self.pt.moveTo(max(0.0, min(x, pw - 20)), max(0.0, min(y, ph - 10)))
+        self.moved = True
+        self.reposition()
+
+    def set_width(self, w_pt):
+        pw = self.viewer.page_sizes[self.idx][0]
+        self.pt.setWidth(max(40.0, min(w_pt, pw - self.pt.x())))
+        self.moved = True
+        self.reposition()
 
     def reposition(self):
         """Place the box on the page according to the zoom."""
         z = self.viewer.zoom
         page = self.viewer.pages[self.idx]
         edit_w = max(60, int(self.pt.width() * z))
-        w = max(edit_w, 400)
-        x = int(self.pt.x() * z)
-        x = max(0, min(x, page.width() - w))
-        y = int(self.pt.y() * z) - self.BAR_H
-        if y < 0:
-            y = 0
+        w = max(edit_w, self.BAR_W)
+        x = max(0, min(int(self.pt.x() * z), page.width() - w))
+        y = max(0, int(self.pt.y() * z) - self.BAR_H)
         self.edit.setFixedWidth(edit_w)
         self.setFixedWidth(w)
         self.move(x, y)
         self._fit_height()
-        # keep the edit area exactly where the text is
-        self.move(x - (0 if x == int(self.pt.x() * z) else 0), y)
         self.raise_()
 
     # ---- result ----
