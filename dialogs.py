@@ -1,0 +1,824 @@
+"""Dialogs: text, split, merge, print, export, signatures & stamps, scale, properties."""
+import datetime
+import os
+from pathlib import Path
+
+import pymupdf
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QPointF, QRect, QRectF, QSize, Qt, QThread, Signal
+from PySide6.QtGui import (QColor, QFont, QFontMetricsF, QImage, QPainter, QPainterPath, QPen, QPixmap)
+from PySide6.QtPrintSupport import QPrintDialog, QPrinter
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QColorDialog, QComboBox,
+                               QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout, QHBoxLayout,
+                               QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit,
+                               QProgressDialog, QPushButton, QRadioButton, QSpinBox, QVBoxLayout, QWidget)
+
+import engineering as eng
+from util import APP_NAME, human_size, is_rtl, page_size_name, parse_pages, sub_dir
+
+
+def _buttons(dlg, ok="OK"):
+    bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+    bb.button(QDialogButtonBox.Ok).setText(ok)
+    bb.button(QDialogButtonBox.Ok).setObjectName("primary")
+    bb.accepted.connect(dlg.accept)
+    bb.rejected.connect(dlg.reject)
+    return bb
+
+
+def color_button(initial, parent=None):
+    """A small button showing a colour; clicking opens the colour picker. .color() -> (r,g,b) 0..1"""
+    class CB(QPushButton):
+        changed = Signal()
+
+        def __init__(s, c):
+            super().__init__()
+            s.c = QColor(c)
+            s.setFixedWidth(46)
+            s.clicked.connect(s.pick)
+            s.paint()
+
+        def paint(s):
+            s.setStyleSheet(f"background:{s.c.name()}; border:1px solid #888; border-radius:4px;")
+
+        def pick(s):
+            c = QColorDialog.getColor(s.c, s, "Colour")
+            if c.isValid():
+                s.c = c
+                s.paint()
+                s.changed.emit()
+
+        def color(s):
+            return (s.c.redF(), s.c.greenF(), s.c.blueF())
+    return CB(initial)
+
+
+# --------------------------------------------------------------------------
+# text / note
+# --------------------------------------------------------------------------
+class TextDialog(QDialog):
+    def __init__(self, parent, title="Text", text="", note=False, size=12, color=(0, 0, 0)):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setMinimumWidth(420)
+        lay = QVBoxLayout(self)
+        self.edit = QPlainTextEdit(text)
+        self.edit.setMinimumHeight(110)
+        lay.addWidget(self.edit)
+        self.size = QSpinBox()
+        self.size.setRange(4, 200)
+        self.size.setValue(int(round(size)))
+        self.bold, self.italic = QCheckBox("Bold"), QCheckBox("Italic")
+        self.col = color_button(QColor.fromRgbF(*color))
+        if not note:
+            row = QHBoxLayout()
+            row.addWidget(QLabel("Size"))
+            row.addWidget(self.size)
+            row.addWidget(self.bold)
+            row.addWidget(self.italic)
+            row.addWidget(self.col)
+            row.addStretch()
+            lay.addLayout(row)
+        lay.addWidget(_buttons(self))
+        self.edit.setFocus()
+
+    def values(self):
+        return dict(text=self.edit.toPlainText().strip(), size=self.size.value(), bold=self.bold.isChecked(),
+                    italic=self.italic.isChecked(), color=self.col.color())
+
+
+# --------------------------------------------------------------------------
+# split / merge / extract
+# --------------------------------------------------------------------------
+class SplitDialog(QDialog):
+    """Split the document into several files."""
+
+    def __init__(self, parent, data, name, toc):
+        super().__init__(parent)
+        self.setWindowTitle("Split PDF")
+        self.setMinimumWidth(480)
+        self.data, self.name, self.toc = data, name, toc
+        with pymupdf.open(stream=data, filetype="pdf") as d:
+            self.n = len(d)
+        lay = QVBoxLayout(self)
+        lay.addWidget(QLabel(f"{self.n} pages. Choose how to split:"))
+        self.g = QButtonGroup(self)
+        self.rb = {}
+        for key, text in (("ranges", "By page ranges – each range becomes a file"),
+                          ("every", "Every N pages"),
+                          ("each", "Each page as a separate file"),
+                          ("bookmarks", "By top-level bookmarks")):
+            rb = QRadioButton(text)
+            self.g.addButton(rb)
+            self.rb[key] = rb
+            lay.addWidget(rb)
+        self.rb["ranges"].setChecked(True)
+        self.rb["bookmarks"].setEnabled(any(t[0] == 1 for t in toc))
+        form = QFormLayout()
+        self.ranges = QLineEdit("1-" + str(max(1, self.n // 2)) + ", " + str(min(self.n, self.n // 2 + 1)) + "-" + str(self.n))
+        self.ranges.setToolTip("Separate files with commas, e.g.  1-3, 4-6, 7")
+        self.every = QSpinBox()
+        self.every.setRange(1, max(1, self.n))
+        self.every.setValue(1 if self.n < 2 else min(5, self.n))
+        form.addRow("Ranges", self.ranges)
+        form.addRow("N =", self.every)
+        self.folder = QLineEdit(str(Path(name).parent) if name else str(Path.home()))
+        b = QPushButton("Browse…")
+        b.clicked.connect(self._browse)
+        h = QHBoxLayout()
+        h.addWidget(self.folder)
+        h.addWidget(b)
+        form.addRow("Save in", h)
+        lay.addLayout(form)
+        lay.addWidget(_buttons(self, "Split"))
+
+    def _browse(self):
+        f = QFileDialog.getExistingDirectory(self, "Choose folder", self.folder.text())
+        if f:
+            self.folder.setText(f)
+
+    def groups(self):
+        n = self.n
+        if self.rb["each"].isChecked():
+            return [[i] for i in range(n)]
+        if self.rb["every"].isChecked():
+            k = self.every.value()
+            return [list(range(i, min(n, i + k))) for i in range(0, n, k)]
+        if self.rb["bookmarks"].isChecked():
+            starts = sorted({t[2] - 1 for t in self.toc if t[0] == 1 and 1 <= t[2] <= n})
+            if not starts or starts[0] != 0:
+                starts.insert(0, 0)
+            return [list(range(s, e)) for s, e in zip(starts, starts[1:] + [n])]
+        out = []
+        for part in self.ranges.text().replace("،", ",").split(","):
+            if part.strip():
+                out.append(parse_pages(part, n))
+        return out
+
+    def run(self):
+        """Create the files. Returns the list of paths."""
+        groups = self.groups()
+        folder = Path(self.folder.text())
+        folder.mkdir(parents=True, exist_ok=True)
+        base = Path(self.name).stem if self.name else "document"
+        paths = []
+        with pymupdf.open(stream=self.data, filetype="pdf") as src:
+            for k, g in enumerate(groups, 1):
+                out = pymupdf.open()
+                for p in g:
+                    out.insert_pdf(src, from_page=p, to_page=p)
+                label = f"{g[0] + 1}" if len(g) == 1 else f"{g[0] + 1}-{g[-1] + 1}"
+                path = folder / f"{base}_{k:02d}_p{label}.pdf"
+                out.save(str(path), garbage=3, deflate=True)
+                out.close()
+                paths.append(str(path))
+        return paths
+
+
+class MergeDialog(QDialog):
+    def __init__(self, parent, files=()):
+        super().__init__(parent)
+        self.setWindowTitle("Merge PDF files")
+        self.setMinimumSize(520, 360)
+        lay = QVBoxLayout(self)
+        lay.addWidget(QLabel("Files are joined in this order (drag to reorder):"))
+        self.list = QListWidget()
+        self.list.setDragDropMode(QAbstractItemView.InternalMove)
+        for f in files:
+            self._add(f)
+        lay.addWidget(self.list)
+        row = QHBoxLayout()
+        for text, fn in (("Add files…", self.add), ("Remove", self.remove)):
+            b = QPushButton(text)
+            b.clicked.connect(fn)
+            row.addWidget(b)
+        row.addStretch()
+        lay.addLayout(row)
+        lay.addWidget(_buttons(self, "Merge"))
+
+    def _add(self, f):
+        it = QListWidgetItem(Path(f).name)
+        it.setData(Qt.UserRole, f)
+        it.setToolTip(f)
+        self.list.addItem(it)
+
+    def add(self):
+        fs, _ = QFileDialog.getOpenFileNames(self, "Add PDF files", "", "PDF files (*.pdf)")
+        for f in fs:
+            self._add(f)
+
+    def remove(self):
+        for it in self.list.selectedItems():
+            self.list.takeItem(self.list.row(it))
+
+    def files(self):
+        return [self.list.item(i).data(Qt.UserRole) for i in range(self.list.count())]
+
+
+def merge_files(files, out_path):
+    out = pymupdf.open()
+    for f in files:
+        with pymupdf.open(f) as s:
+            if s.needs_pass:
+                raise ValueError(f"{Path(f).name} is password protected")
+            out.insert_pdf(s)
+    out.save(out_path, garbage=3, deflate=True)
+    out.close()
+
+
+# --------------------------------------------------------------------------
+# export images
+# --------------------------------------------------------------------------
+class ExportImagesDialog(QDialog):
+    def __init__(self, parent, n, cur):
+        super().__init__(parent)
+        self.setWindowTitle("Export pages as images")
+        self.n = n
+        lay = QFormLayout(self)
+        self.pages = QLineEdit(f"1-{n}" if n > 1 else "1")
+        self.dpi = QComboBox()
+        self.dpi.addItems(["72", "100", "150", "200", "300", "600"])
+        self.dpi.setCurrentText("150")
+        self.fmt = QComboBox()
+        self.fmt.addItems(["PNG", "JPG"])
+        self.folder = QLineEdit(str(Path.home() / "Pictures"))
+        b = QPushButton("Browse…")
+        b.clicked.connect(lambda: self.folder.setText(QFileDialog.getExistingDirectory(self, "Folder", self.folder.text()) or self.folder.text()))
+        h = QHBoxLayout()
+        h.addWidget(self.folder)
+        h.addWidget(b)
+        lay.addRow("Pages", self.pages)
+        lay.addRow("Resolution (dpi)", self.dpi)
+        lay.addRow("Format", self.fmt)
+        lay.addRow("Save in", h)
+        lay.addRow(_buttons(self, "Export"))
+
+    def run(self, data, base, parent):
+        pages = parse_pages(self.pages.text(), self.n)
+        dpi = int(self.dpi.currentText())
+        ext = self.fmt.currentText().lower()
+        folder = Path(self.folder.text())
+        folder.mkdir(parents=True, exist_ok=True)
+        prog = QProgressDialog("Exporting…", "Cancel", 0, len(pages), parent)
+        prog.setWindowModality(Qt.WindowModal)
+        prog.setMinimumDuration(0)
+        count = 0
+        with pymupdf.open(stream=data, filetype="pdf") as d:
+            for k, p in enumerate(pages):
+                prog.setValue(k)
+                QApplication.processEvents()
+                if prog.wasCanceled():
+                    break
+                d[p].get_pixmap(dpi=dpi, alpha=False).save(str(folder / f"{base}_p{p + 1:03d}.{ext}"))
+                count += 1
+        prog.setValue(len(pages))
+        return count, str(folder)
+
+
+# --------------------------------------------------------------------------
+# print
+# --------------------------------------------------------------------------
+class PrintOptions(QDialog):
+    def __init__(self, parent, n, cur):
+        super().__init__(parent)
+        self.setWindowTitle("Print")
+        self.n, self.cur = n, cur
+        lay = QVBoxLayout(self)
+        box = QFormLayout()
+        self.rng = QComboBox()
+        self.rng.addItems(["All pages", "Current page", "Pages…"])
+        self.txt = QLineEdit()
+        self.txt.setPlaceholderText("e.g. 1-3, 7")
+        self.txt.setEnabled(False)
+        self.rng.currentIndexChanged.connect(lambda i: self.txt.setEnabled(i == 2))
+        self.scale = QComboBox()
+        self.scale.addItems(["Fit to paper", "Actual size (100%)", "Custom %"])
+        self.pct = QSpinBox()
+        self.pct.setRange(5, 400)
+        self.pct.setValue(100)
+        self.pct.setSuffix(" %")
+        self.pct.setEnabled(False)
+        self.scale.currentIndexChanged.connect(lambda i: self.pct.setEnabled(i == 2))
+        self.auto = QCheckBox("Choose portrait / landscape automatically for each page")
+        self.auto.setChecked(True)
+        self.center = QCheckBox("Centre on the paper")
+        self.center.setChecked(True)
+        self.gray = QCheckBox("Print in black & white")
+        box.addRow("Range", self.rng)
+        box.addRow("", self.txt)
+        box.addRow("Scale", self.scale)
+        box.addRow("", self.pct)
+        lay.addLayout(box)
+        for c in (self.auto, self.center, self.gray):
+            lay.addWidget(c)
+        lay.addWidget(_buttons(self, "Next: choose printer…"))
+
+    def pages(self):
+        i = self.rng.currentIndex()
+        if i == 0:
+            return list(range(self.n))
+        if i == 1:
+            return [self.cur]
+        return parse_pages(self.txt.text(), self.n)
+
+
+def print_pdf(parent, data, cur_page, title):
+    with pymupdf.open(stream=data, filetype="pdf") as d:
+        n = len(d)
+    opt = PrintOptions(parent, n, cur_page)
+    while True:
+        if opt.exec() != QDialog.Accepted:
+            return False
+        try:
+            pages = opt.pages()
+            break
+        except ValueError as ex:
+            QMessageBox.warning(parent, APP_NAME, str(ex))
+    printer = QPrinter(QPrinter.HighResolution)
+    printer.setDocName(title)
+    dlg = QPrintDialog(printer, parent)
+    if dlg.exec() != QDialog.Accepted:
+        return False
+    from PySide6.QtGui import QPageLayout
+    res = printer.resolution()
+    painter = QPainter()
+    if not painter.begin(printer):
+        QMessageBox.warning(parent, APP_NAME, "Could not start the printer.")
+        return False
+    prog = QProgressDialog("Printing…", "Cancel", 0, len(pages), parent)
+    prog.setWindowModality(Qt.WindowModal)
+    prog.setMinimumDuration(0)
+    with pymupdf.open(stream=data, filetype="pdf") as d:
+        for k, p in enumerate(pages):
+            prog.setValue(k)
+            QApplication.processEvents()
+            if prog.wasCanceled():
+                break
+            pg = d[p]
+            w_pt, h_pt = pg.rect.width, pg.rect.height
+            if opt.auto.isChecked():
+                printer.setPageOrientation(QPageLayout.Landscape if w_pt > h_pt else QPageLayout.Portrait)
+            if k > 0:
+                printer.newPage()
+            area = printer.pageRect(QPrinter.DevicePixel)
+            pw, ph = w_pt / 72 * res, h_pt / 72 * res          # page size in printer pixels at 100 %
+            mode = opt.scale.currentIndex()
+            s = min(area.width() / pw, area.height() / ph) if mode == 0 else (1.0 if mode == 1 else opt.pct.value() / 100)
+            tw, th = pw * s, ph * s
+            x = area.x() + ((area.width() - tw) / 2 if opt.center.isChecked() else 0)
+            y = area.y() + ((area.height() - th) / 2 if opt.center.isChecked() else 0)
+            eff_dpi = min(res * s, 300)                          # no need to rasterise above 300 dpi
+            pix = pg.get_pixmap(dpi=max(36, eff_dpi), alpha=False,
+                                colorspace=pymupdf.csGRAY if opt.gray.isChecked() else pymupdf.csRGB)
+            fmt = QImage.Format_Grayscale8 if opt.gray.isChecked() else QImage.Format_RGB888
+            img = QImage(pix.samples, pix.width, pix.height, pix.stride, fmt)
+            painter.drawImage(QRectF(x, y, tw, th), img)
+    painter.end()
+    prog.setValue(len(pages))
+    return True
+
+
+# --------------------------------------------------------------------------
+# signatures and stamps
+# --------------------------------------------------------------------------
+def _trim(img, pad=4):
+    """Crop transparent borders of an ARGB image."""
+    w, h = img.width(), img.height()
+    x0, y0, x1, y1 = w, h, -1, -1
+    for y in range(h):
+        for x in range(w):
+            if img.pixelColor(x, y).alpha() > 8:
+                x0, y0, x1, y1 = min(x0, x), min(y0, y), max(x1, x), max(y1, y)
+    if x1 < 0:
+        return img
+    return img.copy(max(0, x0 - pad), max(0, y0 - pad), min(w, x1 + pad) - max(0, x0 - pad), min(h, y1 + pad) - max(0, y0 - pad))
+
+
+def png_bytes(img):
+    ba = QByteArray()
+    buf = QBuffer(ba)
+    buf.open(QIODevice.WriteOnly)
+    img.save(buf, "PNG")
+    return bytes(ba)
+
+
+def render_stamp(lines, color, border=True, scale=3):
+    """A text stamp as a transparent image. Handles Arabic through Qt text shaping."""
+    font = QFont("Arial", 28)
+    font.setBold(True)
+    fm = QFontMetricsF(font)
+    pad = 16 * scale / 3
+    big = 1.0 if len(lines) == 1 else 0.55
+    fonts = []
+    for i, ln in enumerate(lines):
+        f = QFont(font)
+        f.setPointSizeF(28 if i == 0 else 28 * big)
+        fonts.append(f)
+    widths = [QFontMetricsF(f).horizontalAdvance(l) for f, l in zip(fonts, lines)]
+    heights = [QFontMetricsF(f).height() for f in fonts]
+    W, H = max(widths) + 2 * pad, sum(heights) + 2 * pad
+    img = QImage(int(W * scale), int(H * scale), QImage.Format_ARGB32)
+    img.fill(Qt.transparent)
+    p = QPainter(img)
+    p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
+    p.scale(scale, scale)
+    c = QColor(color)
+    p.setPen(QPen(c, 4))
+    if border:
+        p.drawRoundedRect(QRectF(3, 3, W - 6, H - 6), 10, 10)
+    y = pad
+    for f, l, h in zip(fonts, lines, heights):
+        p.setFont(f)
+        p.setPen(c)
+        p.drawText(QRectF(0, y, W, h), Qt.AlignCenter, l)
+        y += h
+    p.end()
+    return img
+
+
+PRESETS = [("APPROVED", "#1E8E3E"), ("REJECTED", "#C5221F"), ("DRAFT", "#5F6368"), ("CONFIDENTIAL", "#C5221F"),
+           ("FOR CONSTRUCTION", "#1A73E8"), ("FOR REVIEW", "#E37400"), ("AS BUILT", "#1E8E3E"),
+           ("VOID", "#C5221F"), ("معتمد", "#1E8E3E"), ("مرفوض", "#C5221F")]
+
+
+class SignaturePad(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setMinimumSize(440, 170)
+        self.strokes, self.cur = [], None
+        self.pen_color = QColor("#10206B")
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.fillRect(self.rect(), Qt.white)
+        p.setPen(QPen(QColor("#CCCCCC"), 1, Qt.DashLine))
+        p.drawLine(15, self.height() - 40, self.width() - 15, self.height() - 40)
+        p.setPen(QPen(self.pen_color, 2.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        for s in self.strokes + ([self.cur] if self.cur else []):
+            path = QPainterPath(s[0])
+            for q in s[1:]:
+                path.lineTo(q)
+            p.drawPath(path)
+            if len(s) == 1:
+                p.drawPoint(s[0])
+
+    def mousePressEvent(self, e):
+        self.cur = [e.position()]
+
+    def mouseMoveEvent(self, e):
+        if self.cur is not None:
+            self.cur.append(e.position())
+            self.update()
+
+    def mouseReleaseEvent(self, e):
+        if self.cur:
+            self.strokes.append(self.cur)
+        self.cur = None
+        self.update()
+
+    def clear(self):
+        self.strokes, self.cur = [], None
+        self.update()
+
+    def image(self):
+        if not self.strokes:
+            return None
+        sc = 3
+        img = QImage(self.width() * sc, self.height() * sc, QImage.Format_ARGB32)
+        img.fill(Qt.transparent)
+        p = QPainter(img)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.scale(sc, sc)
+        p.setPen(QPen(self.pen_color, 2.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        for s in self.strokes:
+            path = QPainterPath(s[0])
+            for q in s[1:]:
+                path.lineTo(q)
+            p.drawPath(path)
+            if len(s) == 1:
+                p.drawPoint(s[0])
+        p.end()
+        return _trim(img)
+
+
+class DrawSignatureDialog(QDialog):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setWindowTitle("Draw your signature")
+        lay = QVBoxLayout(self)
+        lay.addWidget(QLabel("Sign with the mouse, pen or finger:"))
+        self.pad = SignaturePad()
+        lay.addWidget(self.pad)
+        row = QHBoxLayout()
+        self.col = color_button("#10206B")
+        self.col.changed.connect(self._col)
+        clr = QPushButton("Clear")
+        clr.clicked.connect(self.pad.clear)
+        row.addWidget(QLabel("Ink"))
+        row.addWidget(self.col)
+        row.addWidget(clr)
+        row.addStretch()
+        lay.addLayout(row)
+        lay.addWidget(_buttons(self, "Save signature"))
+
+    def _col(self):
+        r, g, b = self.col.color()
+        self.pad.pen_color = QColor.fromRgbF(r, g, b)
+        self.pad.update()
+
+
+class TextStampDialog(QDialog):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setWindowTitle("New text stamp")
+        self.setMinimumWidth(360)
+        lay = QFormLayout(self)
+        self.text = QLineEdit("APPROVED")
+        self.date = QCheckBox("Add today's date")
+        self.date.setChecked(True)
+        self.extra = QLineEdit()
+        self.extra.setPlaceholderText("Optional second line, e.g. name / company")
+        self.border = QCheckBox("Frame")
+        self.border.setChecked(True)
+        self.col = color_button("#1E8E3E")
+        self.prev = QLabel()
+        self.prev.setAlignment(Qt.AlignCenter)
+        self.prev.setMinimumHeight(90)
+        for w in (self.text, self.extra):
+            w.textChanged.connect(self.update_preview)
+        self.date.toggled.connect(self.update_preview)
+        self.border.toggled.connect(self.update_preview)
+        self.col.changed.connect(self.update_preview)
+        lay.addRow("Text", self.text)
+        lay.addRow("", self.extra)
+        lay.addRow("", self.date)
+        lay.addRow("", self.border)
+        lay.addRow("Colour", self.col)
+        lay.addRow(self.prev)
+        lay.addRow(_buttons(self, "Save stamp"))
+        self.update_preview()
+
+    def lines(self):
+        out = [self.text.text().strip() or " "]
+        if self.extra.text().strip():
+            out.append(self.extra.text().strip())
+        if self.date.isChecked():
+            out.append(datetime.date.today().strftime("%d/%m/%Y"))
+        return out
+
+    def image(self):
+        r, g, b = self.col.color()
+        return render_stamp(self.lines(), QColor.fromRgbF(r, g, b), self.border.isChecked())
+
+    def update_preview(self):
+        pm = QPixmap.fromImage(self.image())
+        self.prev.setPixmap(pm.scaled(300, 90, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+
+
+class StampLibrary(QDialog):
+    """Pick a signature / stamp to place on the page. Own items are stored in the app data folder."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setWindowTitle("Signatures & stamps")
+        self.setMinimumSize(560, 460)
+        self.chosen = None          # (png bytes, aspect)
+        lay = QVBoxLayout(self)
+        lay.addWidget(QLabel("Choose one, then click on the page where it should go."))
+        self.list = QListWidget()
+        self.list.setViewMode(QListWidget.IconMode)
+        self.list.setIconSize(QSize(150, 70))
+        self.list.setGridSize(QSize(170, 100))
+        self.list.setResizeMode(QListWidget.Adjust)
+        self.list.setMovement(QListWidget.Static)
+        self.list.itemDoubleClicked.connect(lambda *_: self.accept())
+        lay.addWidget(self.list)
+        row = QHBoxLayout()
+        for text, fn in (("Draw signature…", self.draw), ("Import image…", self.import_image),
+                         ("New text stamp…", self.new_stamp), ("Delete", self.delete)):
+            b = QPushButton(text)
+            b.clicked.connect(fn)
+            row.addWidget(b)
+        lay.addLayout(row)
+        bb = _buttons(self, "Place on page")
+        lay.addWidget(bb)
+        self.reload()
+
+    # -- storage ------------------------------------------------------------
+    def folder(self):
+        return sub_dir("stamps")
+
+    def reload(self):
+        self.list.clear()
+        for f in sorted(self.folder().glob("*.png"), key=lambda p: p.stat().st_mtime, reverse=True):
+            img = QImage(str(f))
+            it = QListWidgetItem(self._icon(img), f.stem)
+            it.setData(Qt.UserRole, str(f))
+            it.setToolTip("Saved by you")
+            self.list.addItem(it)
+        for text, col in PRESETS:
+            img = render_stamp([text], QColor(col))
+            it = QListWidgetItem(self._icon(img), text)
+            it.setData(Qt.UserRole, "preset:" + text + "|" + col)
+            self.list.addItem(it)
+        self.list.setCurrentRow(0)
+
+    @staticmethod
+    def _icon(img):
+        from PySide6.QtGui import QIcon
+        bg = QPixmap(150, 70)
+        bg.fill(QColor("white"))
+        p = QPainter(bg)
+        pm = QPixmap.fromImage(img).scaled(142, 62, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        p.drawPixmap((150 - pm.width()) // 2, (70 - pm.height()) // 2, pm)
+        p.end()
+        return QIcon(bg)
+
+    def _save(self, img, base):
+        name = base
+        k = 1
+        while (self.folder() / f"{name}.png").exists():
+            k += 1
+            name = f"{base} {k}"
+        img.save(str(self.folder() / f"{name}.png"))
+        self.reload()
+
+    def draw(self):
+        d = DrawSignatureDialog(self)
+        if d.exec() == QDialog.Accepted:
+            img = d.pad.image()
+            if img:
+                self._save(img, "Signature")
+
+    def import_image(self):
+        f, _ = QFileDialog.getOpenFileName(self, "Signature or stamp image", "", "Images (*.png *.jpg *.jpeg *.bmp)")
+        if not f:
+            return
+        img = QImage(f).convertToFormat(QImage.Format_ARGB32)
+        if not img.hasAlphaChannel() or img.pixelColor(0, 0).alpha() == 255:
+            if QMessageBox.question(self, APP_NAME, "Make the white background transparent?") == QMessageBox.Yes:
+                for y in range(img.height()):
+                    for x in range(img.width()):
+                        c = img.pixelColor(x, y)
+                        lum = (c.red() + c.green() + c.blue()) / 3
+                        if lum > 235:
+                            c.setAlpha(0)
+                        elif lum > 170:
+                            c.setAlpha(int((235 - lum) / 65 * 255))
+                        img.setPixelColor(x, y, c)
+                img = _trim(img)
+        self._save(img, Path(f).stem)
+
+    def new_stamp(self):
+        d = TextStampDialog(self)
+        if d.exec() == QDialog.Accepted:
+            self._save(d.image(), d.text.text().strip()[:30] or "Stamp")
+
+    def delete(self):
+        it = self.list.currentItem()
+        if it and not it.data(Qt.UserRole).startswith("preset:"):
+            try:
+                os.remove(it.data(Qt.UserRole))
+            except OSError:
+                pass
+            self.reload()
+
+    def accept(self):
+        it = self.list.currentItem()
+        if not it:
+            return
+        key = it.data(Qt.UserRole)
+        if key.startswith("preset:"):
+            text, col = key[7:].split("|")
+            img = render_stamp([text], QColor(col))
+        else:
+            img = QImage(key)
+        self.chosen = (png_bytes(img), img.width() / max(1, img.height()))
+        super().accept()
+
+
+def date_stamp_png():
+    """Today's date as a ready stamp."""
+    img = render_stamp([datetime.date.today().strftime("%d/%m/%Y")], QColor("#1A1A1A"), border=True)
+    return png_bytes(img), img.width() / img.height()
+
+
+# --------------------------------------------------------------------------
+# scale
+# --------------------------------------------------------------------------
+class CalibrateDialog(QDialog):
+    def __init__(self, parent, paper_pts, unit):
+        super().__init__(parent)
+        self.setWindowTitle("Calibrate scale")
+        self.pts = paper_pts
+        lay = QFormLayout(self)
+        lay.addRow(QLabel(f"You measured {paper_pts:.1f} pt ({paper_pts * eng.PT_MM:.1f} mm on paper).\n"
+                          "Type its real length on the drawing (e.g. a known dimension):"))
+        self.val = QDoubleSpinBox()
+        self.val.setRange(0.0001, 1e9)
+        self.val.setDecimals(4)
+        self.val.setValue(1.0)
+        self.unit = QComboBox()
+        self.unit.addItems(list(eng.UNITS))
+        self.unit.setCurrentText(unit)
+        row = QHBoxLayout()
+        row.addWidget(self.val)
+        row.addWidget(self.unit)
+        lay.addRow("Real length", row)
+        self.all = QCheckBox("Use for all pages")
+        lay.addRow(self.all)
+        lay.addRow(_buttons(self, "Set scale"))
+
+    def result_scale(self):
+        mm = self.val.value() * eng.UNITS[self.unit.currentText()]
+        return mm / self.pts, self.unit.currentText(), self.all.isChecked()
+
+
+class RatioDialog(QDialog):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setWindowTitle("Drawing scale")
+        lay = QFormLayout(self)
+        lay.addRow(QLabel("The drawing is printed at the scale:"))
+        self.combo = QComboBox()
+        self.combo.setEditable(True)
+        self.combo.addItems([f"1:{r}" for r in eng.RATIOS])
+        self.combo.setCurrentText("1:100")
+        lay.addRow("Scale", self.combo)
+        self.all = QCheckBox("Use for all pages")
+        self.all.setChecked(True)
+        lay.addRow(self.all)
+        lay.addRow(QLabel("Tip: if the sheet was scaled when it was plotted, use Calibrate instead."))
+        lay.addRow(_buttons(self, "Set scale"))
+
+    def result_scale(self):
+        t = self.combo.currentText().replace(" ", "")
+        a, _, b = t.partition(":")
+        try:
+            n = float(b) / float(a) if b else float(a)
+        except ValueError:
+            raise ValueError("Write the scale like 1:100")
+        if n <= 0:
+            raise ValueError("Write the scale like 1:100")
+        return n * eng.PT_MM, self.all.isChecked()
+
+
+# --------------------------------------------------------------------------
+# properties
+# --------------------------------------------------------------------------
+class PropertiesDialog(QDialog):
+    def __init__(self, parent, viewer):
+        super().__init__(parent)
+        self.setWindowTitle("Document properties")
+        self.setMinimumWidth(460)
+        doc = viewer.doc
+        md = doc.metadata or {}
+        lay = QFormLayout(self)
+        size = os.path.getsize(viewer.path) if viewer.path and os.path.exists(viewer.path) else 0
+        sizes = {}
+        for i, pg in enumerate(doc):
+            r = pg.mediabox
+            sizes.setdefault(page_size_name(r.width, r.height), []).append(i + 1)
+        rows = [("File", viewer.path or ""), ("Size", human_size(size)), ("Pages", str(len(doc))),
+                ("Title", md.get("title", "")), ("Author", md.get("author", "")),
+                ("Subject", md.get("subject", "")), ("Creator", md.get("creator", "")),
+                ("Producer", md.get("producer", "")), ("Created", md.get("creationDate", "")),
+                ("Modified", md.get("modDate", "")), ("PDF version", md.get("format", "")),
+                ("Layers", str(len(viewer.layers()))),
+                ("Markups", str(len(viewer.list_markups())))]
+        for k, v in rows:
+            lab = QLabel(v)
+            lab.setWordWrap(True)
+            lab.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            lay.addRow(k, lab)
+        for name, pages in sizes.items():
+            txt = ", ".join(map(str, pages[:12])) + (" …" if len(pages) > 12 else "")
+            lay.addRow("Page size", QLabel(f"{name}   (pages {txt})"))
+        bb = QDialogButtonBox(QDialogButtonBox.Close)
+        bb.rejected.connect(self.reject)
+        bb.button(QDialogButtonBox.Close).clicked.connect(self.accept)
+        lay.addRow(bb)
+
+
+# --------------------------------------------------------------------------
+# PDF -> Word in the background
+# --------------------------------------------------------------------------
+class ConvertThread(QThread):
+    done = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, src, dst):
+        super().__init__()
+        self.src, self.dst = src, dst
+
+    def run(self):
+        try:
+            from pdf2docx import Converter
+            cv = Converter(self.src)
+            try:
+                cv.convert(self.dst)
+            finally:
+                cv.close()
+            self.done.emit(self.dst)
+        except Exception as ex:  # noqa: BLE001
+            self.failed.emit(str(ex))
