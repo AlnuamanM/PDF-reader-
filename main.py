@@ -22,7 +22,7 @@ from ribbon import Ribbon
 from util import APP_NAME, Store, parse_pages
 from viewer import Viewer
 
-TOOLS = ["select", "hand", "note", "text", "pen", "pen_hl", "line", "arrow", "rect", "ellipse",
+TOOLS = ["select", "hand", "note", "text", "pen", "pen_hl", "line", "arrow", "rect", "ellipse", "count", "print_area",
          "len", "area", "calib"]
 
 
@@ -36,7 +36,8 @@ class MainWindow(QMainWindow):
                      "text_size": float(store.get("text_size", 12)), "text_color": tuple(store.get("text_color", (0, 0, 0))),
                      "text_bold": bool(store.get("text_bold", False)), "text_italic": bool(store.get("text_italic", False)),
                      "stamp_w": float(store.get("stamp_w", 40)), "stamp_angle": float(store.get("stamp_angle", 0)),
-                     "stamp_jitter": float(store.get("stamp_jitter", 6)), "stamp_repeat": bool(store.get("stamp_repeat", True))}
+                     "stamp_jitter": float(store.get("stamp_jitter", 6)), "stamp_repeat": bool(store.get("stamp_repeat", True)),
+                     "count_group": store.get("count_group", "Item")}
         self.A = {}
         self.icon_actions = []
         self.threads = []
@@ -168,7 +169,19 @@ class MainWindow(QMainWindow):
         a("save", "Save", "save", self.save, "Ctrl+S")
         a("saveas", "Save as…", "saveas", self.save_as, "Ctrl+Shift+S")
         a("savecopy", "Save a copy…", "saveas", lambda: self.save_as(copy=True))
-        a("print", "Print", "print", self.print_doc, "Ctrl+P")
+        a("print", "Print…", "print", self.print_doc, "Ctrl+P", tip="Print with preview and all options (Ctrl+P)")
+        a("print_page", "Current page", "print_page", lambda: self.print_doc({"range": "current"}))
+        a("print_view", "What's on screen", "print_view", lambda: self.print_doc({"range": "view"}),
+          tip="Print exactly the part of the page you see now")
+        a("print_scale", "To scale", "to_scale", lambda: self.print_doc({"scale": "toscale"}),
+          tip="Print the drawing at a chosen scale, e.g. an A1 1:100 drawing on A3 at 1:200")
+        a("print_poster", "Poster / tiles", "poster", lambda: self.print_doc({"poster": True, "scale": "actual"}),
+          tip="Print a big drawing at full size over several smaller sheets")
+        a("print_nup", "Pages per sheet", "thumbs", lambda: self.print_doc({"nup": 4}))
+        a("print_pdf", "Print to PDF", "saveas", lambda: self.print_doc({}, to_pdf=True),
+          tip="Save the print layout as a PDF (for print shops and plotters)")
+        a("compare", "Compare drawings", "compare", self.compare,
+          tip="Overlay two versions of a drawing: red = added, blue = removed")
         a("word", "To Word", "word", self.to_word)
         a("images", "To images", "images", self.to_images)
         a("text_extract", "To text", "text_extract", self.to_text)
@@ -198,7 +211,8 @@ class MainWindow(QMainWindow):
         for n, t, i in (("select", "Select", "select"), ("hand", "Hand", "hand"), ("note", "Note", "note"),
                         ("pen", "Pen", "pen"), ("pen_hl", "Highlighter", "pen_hl"), ("line", "Line", "line"),
                         ("arrow", "Arrow", "arrow"), ("rect", "Rectangle", "rect"), ("ellipse", "Ellipse", "ellipse"),
-                        ("len", "Length", "measure"), ("area", "Area", "area"), ("calib", "Calibrate", "calibrate")):
+                        ("len", "Length", "measure"), ("area", "Area", "area"), ("calib", "Calibrate", "calibrate"),
+                        ("count", "Count", "count"), ("print_area", "Print area", "print_area")):
             x = a("t_" + n, t, i, lambda n=n: self.tool(n), None, True)
         self.A["t_text"] = self.A["add_text"]
         self.tool_group = QActionGroup(self)
@@ -254,7 +268,8 @@ class MainWindow(QMainWindow):
                           "rot_r", "extract", "up", "down", "signature", "date_stamp", "ratio", "markups_csv", "snap",
                           "zoom_in", "zoom_out", "fit_width", "fit_page", "actual", "view_l", "view_r", "night",
                           "first", "prev", "next", "last", "show_nav", "show_bm", "show_layers", "show_hist",
-                          "show_mk"] + ["t_" + t for t in TOOLS]
+                          "show_mk", "print_page", "print_view", "print_scale", "print_poster", "print_nup", "print_pdf",
+                          "compare"] + ["t_" + t for t in TOOLS]
         self.needs_sel = ["edit_text", "delete_text", "redact", "highlight", "underline", "strike", "hlnote", "copy", "translate"]
 
     # ------------------------------------------------------------------
@@ -272,6 +287,10 @@ class MainWindow(QMainWindow):
         t.group("Close", A["close"], A["exit"])
         t.group("Help", A["about"])
         # Home
+        t = r.add("Print")
+        t.group("Print", A["print"], A["print_page"], A["print_view"], A["t_print_area"])
+        t.group("Large drawings", A["print_scale"], A["print_poster"], A["print_nup"])
+        t.group("Output", A["print_pdf"])
         t = r.add("Home")
         t.group("Undo", A["undo"], A["redo"])
         t.group("Tools", A["t_select"], A["t_hand"], A["find"], A["copy"])
@@ -304,7 +323,9 @@ class MainWindow(QMainWindow):
         t = r.add("Measure")
         t.group("Scale", A["t_calib"], A["ratio"], self._scale_widget())
         t.group("Measure", A["t_len"], A["t_area"], A["snap"])
+        t.group("Count", A["t_count"], self._count_widget())
         t.group("Results", A["show_mk"], A["markups_csv"])
+        t.group("Revisions", A["compare"])
         # View
         t = r.add("View")
         t.group("Zoom", A["zoom_in"], A["zoom_out"], (A["fit_width"], A["fit_page"], A["actual"]))
@@ -441,6 +462,7 @@ class MainWindow(QMainWindow):
         v.requestAnnot.connect(self._ask_annot)
         v.requestContext.connect(self._context_menu)
         v.requestCalibrate.connect(self._calibrate)
+        v.requestPrintArea.connect(lambda idx, clip: self.print_doc({'range': 'area'}, area=(idx, clip)))
         self.stack.addWidget(v)
         idx = self.tabs.addTab(Path(path).name)
         self.tabs.setTabToolTip(idx, path)
@@ -612,6 +634,8 @@ class MainWindow(QMainWindow):
             return
         v.set_tool(name)
         hints = {"note": "Click where the note should go.", "text": "Click where the text should start.",
+                 "count": "Click on each item to count it. Choose what you count in the ribbon. Esc to stop.",
+                 "print_area": "Drag a rectangle around the part you want to print.",
                  "len": "Click points along the line; double-click or Enter to finish. Shift = straight lines.",
                  "area": "Click the corners; double-click or Enter to finish. Shift = straight lines.",
                  "calib": "Drag along something with a known length (a dimension line, for example).",
@@ -695,10 +719,43 @@ class MainWindow(QMainWindow):
         if v:
             self._save_as_viewer(v, copy)
 
-    def print_doc(self):
+    def print_doc(self, preset=None, area=None, to_pdf=False):
         v = self.need()
-        if v:
-            dialogs.print_pdf(self, v.snapshot_bytes(), v.current_page(), Path(v.path).name)
+        if not v:
+            return
+        import printing
+        src = dict(data=v.snapshot_bytes(), name=Path(v.path).name, path=v.path, cur=v.current_page(),
+                   view=v.visible_clip(), area=area,
+                   scales={i: v.scale_for(i) for i in range(len(v.pages)) if v.scale_for(i)},
+                   thumbs=self.thumbs.selected_pages())
+        d = printing.PrintCenter(self, self.store, src, preset or {})
+        if to_pdf:
+            d.b_pdf.setFocus()
+            d.b_print.setDefault(False)
+            d.b_pdf.setDefault(True)
+        d.exec()
+
+    def compare(self):
+        v = self.need()
+        if not v:
+            return
+        import compare
+        others = [w.path for w in self.viewers() if w is not v and w.path]
+        compare.CompareDialog(self, v.snapshot_bytes(), Path(v.path).name, v.current_page(), others).exec()
+
+    def _count_widget(self):
+        w = QWidget()
+        h = QVBoxLayout(w)
+        h.setContentsMargins(0, 4, 0, 0)
+        self.count_box = QComboBox()
+        self.count_box.setEditable(True)
+        self.count_box.addItems(["Item", "Door", "Window", "Column", "Light", "Socket", "Sprinkler", "AC unit"])
+        self.count_box.setCurrentText(self.opts.get("count_group", "Item"))
+        self.count_box.setMinimumWidth(120)
+        self.count_box.currentTextChanged.connect(lambda t: self.opts.__setitem__("count_group", t))
+        h.addWidget(QLabel("Count what"))
+        h.addWidget(self.count_box)
+        return w
 
     def _temp_pdf(self, v):
         fd, tmp = tempfile.mkstemp(suffix=".pdf")

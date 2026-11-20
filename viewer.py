@@ -31,10 +31,11 @@ MAX_UNDO_BYTES = 400 * 1024 * 1024
 MEASURE_TAG = "DA-M"
 LABEL_TAG = "DA-ML"
 
-DRAG_TOOLS = {"rect", "ellipse", "line", "arrow", "calib"}
+DRAG_TOOLS = {"rect", "ellipse", "line", "arrow", "calib", "print_area"}
 POLY_TOOLS = {"len", "area"}
 FREE_TOOLS = {"pen", "pen_hl"}
 CLICK_TOOLS = {"note", "text"}
+COUNT_TAG = "DA-C"
 
 
 class PageWidget(QWidget):
@@ -126,6 +127,7 @@ class Viewer(QScrollArea):
     requestAnnot = Signal(int, int)
     requestContext = Signal(int, QPointF, object)
     requestCalibrate = Signal(int, float)
+    requestPrintArea = Signal(int, object)
     layersChanged = Signal()
     stampChanged = Signal()
 
@@ -677,6 +679,9 @@ class Viewer(QScrollArea):
         if t == "image":
             self.commit_image(idx, (pt.x(), pt.y()), None)
             return
+        if t == "count":
+            self.commit_count(idx, pt)
+            return
         if t in DRAG_TOOLS and d and d["page"] == idx:
             p0, p1 = d["pts"]
             self.draft = None
@@ -686,6 +691,10 @@ class Viewer(QScrollArea):
                 if t == "calib":
                     self.requestCalibrate.emit(idx, eng.dist(p0, p1))
                     self._calib_page = idx
+                elif t == "print_area":
+                    self.set_tool(None)
+                    r = pymupdf.Rect(p0, p1).normalize()
+                    self.requestPrintArea.emit(idx, self.to_base_clip(idx, r))
                 else:
                     self.commit_shape(t, idx, p0, p1)
             for w in self.pages:
@@ -816,6 +825,11 @@ class Viewer(QScrollArea):
         pen.setJoinStyle(Qt.RoundJoin)
         p.setBrush(Qt.NoBrush)
         S = lambda q: QPointF(q[0] * z, q[1] * z)
+        if kind == "print_area":
+            p.setPen(QPen(QColor("#1A73E8"), 2, Qt.DashLine))
+            p.setBrush(QColor(26, 115, 232, 30))
+            p.drawRect(QRectF(S(pts[0]), S(pts[1])).normalized())
+            return
         if kind in ("rect", "ellipse", "image"):
             r = QRectF(S(pts[0]), S(pts[1])).normalized()
             if kind == "image":
@@ -1109,12 +1123,12 @@ class Viewer(QScrollArea):
             if not a:
                 return
             subject = a.info.get("subject", "")
-            mid = subject.split("|")[-1] if subject.startswith((MEASURE_TAG + "|", LABEL_TAG + "|")) else None
+            mid = subject.split("|")[-1] if subject.startswith((MEASURE_TAG + "|", LABEL_TAG + "|", COUNT_TAG + "|")) else None
             pg.delete_annot(a)
             if mid:   # a measurement and its label go together
                 for b in list(pg.annots()):
                     s = b.info.get("subject", "")
-                    if s.startswith((MEASURE_TAG + "|", LABEL_TAG + "|")) and s.split("|")[-1] == mid:
+                    if s.startswith((MEASURE_TAG + "|", LABEL_TAG + "|", COUNT_TAG + "|")) and s.split("|")[-1] == mid:
                         pg.delete_annot(b)
         self.mutate(fn, f"Delete annotation (p.{idx + 1})")
 
@@ -1654,11 +1668,77 @@ class Viewer(QScrollArea):
                         meas = {"kind": parts[1], "value": float(parts[2]), "unit": parts[3]}
                     except Exception:
                         meas = None
+                count = None
+                if subj.startswith(COUNT_TAG + "|"):
+                    count = subj.split("|")[1]
                 r = a.rect * pg.rotation_matrix
-                out.append({"page": i, "xref": a.xref, "type": "Measure " + (meas["kind"] if meas else kind) if meas else kind,
+                typ = ("Measure " + meas["kind"]) if meas else (f"Count: {count}" if count else kind)
+                out.append({"page": i, "xref": a.xref, "type": typ, "count": count,
                             "content": info.get("content", ""), "meas": meas, "rect": r,
                             "date": info.get("modDate", "") or info.get("creationDate", "")})
         return out
+
+    # ------------------------------------------------------------------
+    # printing helpers
+    # ------------------------------------------------------------------
+    def to_base_clip(self, idx, rect_view):
+        """A rectangle on the screen page -> the same area in the page as stored in the file (for printing)."""
+        un = pymupdf.Rect(rect_view) * self.doc[idx].derotation_matrix
+        with self._base_rotation():
+            m = self.doc[idx].rotation_matrix
+        return (un * m).normalize()
+
+    def visible_clip(self):
+        """(page, rectangle) of the current page area that is visible on screen."""
+        if not self.pages:
+            return None
+        idx = self.current_page()
+        w = self.pages[idx]
+        x0 = self.horizontalScrollBar().value() - w.x()
+        y0 = self.verticalScrollBar().value() - w.y()
+        z = self.zoom
+        r = pymupdf.Rect(x0 / z, y0 / z, (x0 + self.viewport().width()) / z, (y0 + self.viewport().height()) / z)
+        r &= pymupdf.Rect(0, 0, *self.page_sizes[idx])
+        if r.is_empty:
+            return None
+        return idx, self.to_base_clip(idx, r)
+
+    # ------------------------------------------------------------------
+    # count tool
+    # ------------------------------------------------------------------
+    def count_totals(self):
+        tot = {}
+        for m in self.list_markups():
+            if m.get("count"):
+                tot[m["count"]] = tot.get(m["count"], 0) + 1
+        return tot
+
+    def commit_count(self, idx, pt):
+        o = self.opts()
+        group = (o.get("count_group") or "Item").strip() or "Item"
+        col = tuple(o["color"])
+        k = self.count_totals().get(group, 0) + 1
+        mid = uuid.uuid4().hex[:8]
+        c = pymupdf.Point(pt.x(), pt.y()) * self.doc[idx].derotation_matrix
+        rad = 6.0
+        R = self.total_rotation(idx)
+        lab_view = pymupdf.Rect(pt.x() + 7, pt.y() - 6, pt.x() + 7 + 6 * len(str(k)) + 6, pt.y() + 6)
+        lab_un = lab_view * self.doc[idx].derotation_matrix
+
+        def fn(doc):
+            pg = doc[idx]
+            a = pg.add_circle_annot(pymupdf.Rect(c.x - rad, c.y - rad, c.x + rad, c.y + rad))
+            a.set_colors(stroke=col, fill=col)
+            a.set_opacity(0.55)
+            a.set_border(width=1)
+            a.set_info(content=f"{group} #{k}", subject=f"{COUNT_TAG}|{group}|{mid}", title=APP_NAME)
+            a.update()
+            lab = pg.add_freetext_annot(lab_un, str(k), fontsize=8, fontname="helv", text_color=col,
+                                        fill_color=(1, 1, 1), align=1, rotate=(360 - R) % 360)
+            lab.set_info(subject=f"{LABEL_TAG}|{mid}", title=APP_NAME)
+            lab.update()
+        self.mutate(fn, f"Count {group} #{k} (p.{idx + 1})")
+        self.message.emit(f"{group}: {k}")
 
     def goto_rect(self, idx, rect):
         w = self.pages[idx]

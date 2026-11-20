@@ -375,6 +375,12 @@ class MarkupsPanel(Panel):
                 else:
                     ta += m["meas"]["value"]
         parts = []
+        counts = {}
+        for m in self.items:
+            if m.get("count"):
+                counts[m["count"]] = counts.get(m["count"], 0) + 1
+        if counts:
+            parts.append("Counts: " + ", ".join(f"{k} {v}" for k, v in sorted(counts.items())))
         if tl:
             parts.append("Total length: " + eng.fmt_len(tl, unit))
         if ta:
