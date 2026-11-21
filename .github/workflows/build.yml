@@ -16,3 +16,21 @@ jobs:
         with:
           name: DAPDFReader-Setup
           path: installer_output/DAPDFReader-Setup.exe
+
+      # Automatic update: when the version in util.py is new, publish the installer as a release
+      # in the public releases repository. The installed programs find it and update themselves.
+      - name: Publish update
+        if: github.ref == 'refs/heads/main'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          RELEASES_REPO: ${{ github.repository_owner }}/DA-PDF-Reader-releases
+        run: |
+          if (-not $env:GH_TOKEN) { Write-Host "RELEASE_TOKEN secret is not set - skipping publish"; exit 0 }
+          $v = (Get-Content installer_output/version.txt -Raw).Trim()
+          gh release view "v$v" --repo $env:RELEASES_REPO *> $null
+          if ($LASTEXITCODE -eq 0) { Write-Host "Version $v is already published - nothing to do"; exit 0 }
+          if (Test-Path release_notes.txt) { $notes = "release_notes.txt" } else { Set-Content notes.tmp "Improvements and fixes."; $notes = "notes.tmp" }
+          gh release create "v$v" installer_output/DAPDFReader-Setup.exe --repo $env:RELEASES_REPO --title "D&A PDF reader $v" --notes-file $notes
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Write-Host "Published version $v"
