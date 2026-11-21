@@ -12,9 +12,16 @@ APP_NAME = "D&A PDF reader"
 # Updates are published as GitHub releases in this PUBLIC repository (only the installer, no code).
 UPDATE_REPO = "AlnuamanM/DA-PDF-Reader-releases"
 
+# Shown once after the program was updated to this version.
+WHATS_NEW = [
+    "Keyboard shortcuts list: File → Shortcuts",
+    "The version number is shown at the bottom right of the window",
+    "After an update, this window shows what changed",
+]
+
 # Shown in Help > About and on the home page. Edit these lines to change the credits.
 CREDITS = {
-    "version": "3.5",
+    "version": "3.6",
     "name_en": "Architect Al-Nu'man Munther",
     "name_ar": "المهندس المعماري النعمان منذر",
     "title_en": "Engineer &amp; Project Manager",

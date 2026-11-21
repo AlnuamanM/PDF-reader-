@@ -19,7 +19,7 @@ from home import HomePage
 from icons import make_icon
 from panels import (BookmarkPanel, HistoryPanel, LayerPanel, MarkupsPanel, SearchPanel, ThumbPanel)
 from ribbon import Ribbon
-from util import APP_NAME, Store, parse_pages
+from util import APP_NAME, CREDITS, WHATS_NEW, Store, parse_pages
 from viewer import Viewer
 
 TOOLS = ["select", "hand", "note", "text", "pen", "pen_hl", "line", "arrow", "rect", "ellipse", "count", "print_area",
@@ -94,6 +94,9 @@ class MainWindow(QMainWindow):
         self.zoom_box.activated.connect(lambda *_: self._zoom_typed())
         sb.addPermanentWidget(self.lbl_scale)
         sb.addPermanentWidget(self.zoom_box)
+        self.lbl_version = QLabel(f"v{CREDITS['version']}")
+        self.lbl_version.setToolTip("Program version – File → Check for updates")
+        sb.addPermanentWidget(self.lbl_version)
 
         self.refresh_timer = QTimer(self)
         self.refresh_timer.setSingleShot(True)
@@ -190,6 +193,7 @@ class MainWindow(QMainWindow):
         a("props", "Properties", "props", self.properties)
         a("about", "About", "props", self.about)
         a("update", "Check for updates", "refresh", lambda: self.updater.check(silent=False))
+        a("shortcuts", "Shortcuts", "props", self.show_shortcuts, "F1", tip="Keyboard shortcuts (F1)")
         a("translate", "Translate to Arabic", "text_extract", self.translate_sel, None, tip="Translate the selected text (English ⇄ Arabic)")
         a("split", "Split", "split", self.split)
         a("merge", "Merge files", "merge", self.merge)
@@ -288,7 +292,7 @@ class MainWindow(QMainWindow):
         t.group("Print & export", A["print"], A["word"], A["images"], A["text_extract"])
         t.group("File", A["split"], A["merge"], A["props"])
         t.group("Close", A["close"], A["exit"])
-        t.group("Help", A["about"], A["update"])
+        t.group("Help", A["about"], A["update"], A["shortcuts"])
         # Home
         t = r.add("Print")
         t.group("Print", A["print"], A["print_page"], A["print_view"], A["t_print_area"])
@@ -1026,6 +1030,31 @@ class MainWindow(QMainWindow):
             wd.setValue(val)
             wd.blockSignals(False)
 
+    def show_shortcuts(self):
+        rows = [("Open a file", "Ctrl+O"), ("Save", "Ctrl+S"), ("Save as", "Ctrl+Shift+S"), ("Print", "Ctrl+P"),
+                ("Close file", "Ctrl+W"), ("Find in the file", "Ctrl+F"), ("Undo / Redo", "Ctrl+Z / Ctrl+Y"),
+                ("Copy selected text", "Ctrl+C"), ("Zoom in / out", "Ctrl+= / Ctrl+-  or  Ctrl+mouse wheel"),
+                ("Fit width / Fit page / Actual size", "Ctrl+0 / Ctrl+9 / Ctrl+1"), ("Full screen", "F11"),
+                ("Scroll sideways", "Shift+mouse wheel"), ("Move the page", "Middle mouse button, or the Hand tool"),
+                ("Select a word", "Double-click"), ("Finish text editing", "Ctrl+Enter   (Esc cancels)"),
+                ("Finish a length / area measurement", "Double-click or Enter   (Backspace removes a point)"),
+                ("Straight lines while measuring", "Hold Shift"), ("Stamp size / rotation", "+  −  /  [  ]"),
+                ("Stop a tool", "Esc"), ("This list", "F1")]
+        html = "<table cellspacing=6>" + "".join(f"<tr><td>{a}</td><td><b>{b}</b></td></tr>" for a, b in rows) + "</table>"
+        box = QMessageBox(self)
+        box.setWindowTitle("Keyboard shortcuts")
+        box.setText(html)
+        box.exec()
+
+    def whats_new(self):
+        """Once per version: tell the user what the update brought."""
+        last = self.store.get("last_version")
+        cur = CREDITS["version"]
+        self.store.set("last_version", cur)
+        if last and last != cur and WHATS_NEW:
+            items = "".join(f"<li>{x}</li>" for x in WHATS_NEW)
+            QMessageBox.information(self, APP_NAME, f"<h3>Updated to version {cur}</h3><ul>{items}</ul>")
+
     def about(self):
         dialogs.AboutDialog(self, (DARK if self.dark else LIGHT)["logo"]).exec()
 
@@ -1164,6 +1193,7 @@ def main():
     store = Store()
     w = MainWindow(store)
     w.showMaximized()
+    QTimer.singleShot(800, w.whats_new)
     QTimer.singleShot(5000, lambda: w.updater.check(silent=True))
     for arg in sys.argv[1:]:
         if arg.lower().endswith(".pdf") and os.path.isfile(arg):
