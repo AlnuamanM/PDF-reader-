@@ -9,9 +9,12 @@ from PySide6.QtCore import QStandardPaths
 
 APP_NAME = "D&A PDF reader"
 
+# Updates are published as GitHub releases in this PUBLIC repository (only the installer, no code).
+UPDATE_REPO = "AlnuamanM/DA-PDF-Reader-releases"
+
 # Shown in Help > About and on the home page. Edit these lines to change the credits.
 CREDITS = {
-    "version": "3.1",
+    "version": "3.5",
     "name_en": "Architect Al-Nu'man Munther",
     "name_ar": "المهندس المعماري النعمان منذر",
     "title_en": "Engineer &amp; Project Manager",

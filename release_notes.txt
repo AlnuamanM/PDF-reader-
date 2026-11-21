@@ -1,0 +1,4 @@
+- Automatic updates: the program checks for new versions and updates itself
+- Print center with live preview: printer, copies, both sides, A4 to A0, print to drawing scale, poster tiles, pages per sheet, print area, plot stamp, watermark, save as PDF
+- Compare two revisions of a drawing (red = added, blue = removed)
+- Count tool (doors, windows, columns...) with totals in Markups

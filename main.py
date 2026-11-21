@@ -99,6 +99,8 @@ class MainWindow(QMainWindow):
         self.refresh_timer.setSingleShot(True)
         self.refresh_timer.timeout.connect(self.refresh_panels)
 
+        import updater
+        self.updater = updater.Updater(self, store)
         self._build_actions()
         self._build_ribbon()
         self.apply_theme()
@@ -187,6 +189,7 @@ class MainWindow(QMainWindow):
         a("text_extract", "To text", "text_extract", self.to_text)
         a("props", "Properties", "props", self.properties)
         a("about", "About", "props", self.about)
+        a("update", "Check for updates", "refresh", lambda: self.updater.check(silent=False))
         a("translate", "Translate to Arabic", "text_extract", self.translate_sel, None, tip="Translate the selected text (English ⇄ Arabic)")
         a("split", "Split", "split", self.split)
         a("merge", "Merge files", "merge", self.merge)
@@ -285,7 +288,7 @@ class MainWindow(QMainWindow):
         t.group("Print & export", A["print"], A["word"], A["images"], A["text_extract"])
         t.group("File", A["split"], A["merge"], A["props"])
         t.group("Close", A["close"], A["exit"])
-        t.group("Help", A["about"])
+        t.group("Help", A["about"], A["update"])
         # Home
         t = r.add("Print")
         t.group("Print", A["print"], A["print_page"], A["print_view"], A["t_print_area"])
@@ -1161,6 +1164,7 @@ def main():
     store = Store()
     w = MainWindow(store)
     w.showMaximized()
+    QTimer.singleShot(5000, lambda: w.updater.check(silent=True))
     for arg in sys.argv[1:]:
         if arg.lower().endswith(".pdf") and os.path.isfile(arg):
             w.open_path(arg)

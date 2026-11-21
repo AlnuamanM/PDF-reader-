@@ -1,8 +1,16 @@
 ; Inno Setup script - https://jrsoftware.org/isinfo.php
+; build.py passes the version: iscc /DMyVersion=3.5 installer.iss
+#ifndef MyVersion
+  #define MyVersion "0.0"
+#endif
+
 [Setup]
 AppId={{B7E1C3A4-5D2F-4E86-9A31-6C0D4A8F1E27}
 AppName=D&A PDF reader
-AppVersion=2.0
+AppVersion={#MyVersion}
+VersionInfoVersion={#MyVersion}
+CloseApplications=yes
+RestartApplications=no
 AppPublisher=D&A
 DefaultDirName={autopf}\DA PDF Reader
 DefaultGroupName=D&A PDF reader
@@ -34,3 +42,5 @@ Root: HKCU; Subkey: "Software\Classes\.pdf\OpenWithList\DAPDFReader.exe"; Flags:
 
 [Run]
 Filename: "{app}\DAPDFReader.exe"; Description: "Launch D&A PDF reader"; Flags: nowait postinstall skipifsilent
+; after an automatic (silent) update, start the new version again
+Filename: "{app}\DAPDFReader.exe"; Flags: nowait; Check: WizardSilent
