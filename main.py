@@ -19,6 +19,7 @@ from home import HomePage
 from icons import make_icon
 from panels import (BookmarkPanel, HistoryPanel, LayerPanel, MarkupsPanel, SearchPanel, ThumbPanel)
 from ribbon import Ribbon
+from i18n import tr
 from util import APP_NAME, CREDITS, WHATS_NEW, Store, parse_pages
 from viewer import Viewer
 
@@ -128,11 +129,12 @@ class MainWindow(QMainWindow):
         return dock
 
     def act(self, name, text, icon=None, slot=None, key=None, checkable=False, tip=None):
+        text, tip = tr(text), tr(tip or text.replace("&", ""))
         a = QAction(text, self)
         if key:
             a.setShortcut(QKeySequence(key))
         a.setCheckable(checkable)
-        a.setToolTip(tip or text.replace("&", ""))
+        a.setToolTip(tip)
         if slot:
             a.triggered.connect(lambda *_, s=slot: self._run(s))
         if icon:
@@ -194,6 +196,16 @@ class MainWindow(QMainWindow):
         a("about", "About", "props", self.about)
         a("update", "Check for updates", "refresh", lambda: self.updater.check(silent=False))
         a("shortcuts", "Shortcuts", "props", self.show_shortcuts, "F1", tip="Keyboard shortcuts (F1)")
+        a("images_pdf", "Images to PDF", "images_pdf", self.images_to_pdf,
+          tip="Make a PDF from photos or scans: order them, choose how many per page")
+        a("table", "Table", "table", self.insert_table, tip="Insert a table: write it, then drag a box on the page")
+        a("language", "Language", "lang", tip="English / العربية")
+        lm = QMenu(self)
+        for code, label in (("en", "English"), ("ar", "العربية")):
+            x = lm.addAction(label, lambda *_, c=code: self.set_language(c))
+            x.setCheckable(True)
+            x.setChecked(self.store.get("lang", "en") == code)
+        self.A["language"].setMenu(lm)
         a("translate", "Translate to Arabic", "text_extract", self.translate_sel, None, tip="Translate the selected text (English ⇄ Arabic)")
         a("split", "Split", "split", self.split)
         a("merge", "Merge files", "merge", self.merge)
@@ -275,7 +287,7 @@ class MainWindow(QMainWindow):
                           "rot_r", "extract", "up", "down", "signature", "date_stamp", "ratio", "markups_csv", "snap",
                           "zoom_in", "zoom_out", "fit_width", "fit_page", "actual", "view_l", "view_r", "night",
                           "first", "prev", "next", "last", "show_nav", "show_bm", "show_layers", "show_hist",
-                          "show_mk", "print_page", "print_view", "print_scale", "print_poster", "print_nup", "print_pdf",
+                          "show_mk", "table", "print_page", "print_view", "print_scale", "print_poster", "print_nup", "print_pdf",
                           "compare"] + ["t_" + t for t in TOOLS]
         self.needs_sel = ["edit_text", "delete_text", "redact", "highlight", "underline", "strike", "hlnote", "copy", "translate"]
 
@@ -283,61 +295,59 @@ class MainWindow(QMainWindow):
     # ribbon
     # ------------------------------------------------------------------
     def _build_ribbon(self):
+        """Seven tabs. Each group: the main command as a big button, the rest as small buttons in columns."""
         A = self.A
         r = self.ribbon
-        # File
         t = r.add("File")
-        t.group("Open", A["open"], A["recent"], A["home"])
+        t.group("Open", A["open"], (A["recent"], A["home"]))
         t.group("Save", A["save"], (A["saveas"], A["savecopy"]))
-        t.group("Print & export", A["print"], A["word"], A["images"], A["text_extract"])
-        t.group("File", A["split"], A["merge"], A["props"])
-        t.group("Close", A["close"], A["exit"])
-        t.group("Help", A["about"], A["update"], A["shortcuts"])
-        # Home
-        t = r.add("Print")
-        t.group("Print", A["print"], A["print_page"], A["print_view"], A["t_print_area"])
-        t.group("Large drawings", A["print_scale"], A["print_poster"], A["print_nup"])
-        t.group("Output", A["print_pdf"])
+        t.group("Print", A["print"], (A["print_page"], A["print_view"], A["t_print_area"]),
+                (A["print_scale"], A["print_poster"], A["print_nup"]))
+        t.group("Export", (A["word"], A["images"], A["text_extract"]), (A["print_pdf"],))
+        t.group("Convert", A["images_pdf"])
+        t.group("Info", (A["props"], A["shortcuts"], A["about"]), (A["update"], A["close"], A["exit"]))
+
         t = r.add("Home")
-        t.group("Undo", A["undo"], A["redo"])
-        t.group("Tools", A["t_select"], A["t_hand"], A["find"], A["copy"])
+        t.group("Undo", (A["undo"], A["redo"]))
+        t.group("Tools", A["t_select"], A["t_hand"], A["find"])
+        t.group("Edit", A["edit_text"], A["add_text"], A["highlight"], A["signature"])
+        t.group("Zoom", (A["zoom_in"], A["zoom_out"]), (A["fit_width"], A["fit_page"]))
         t.group("Navigate", (A["first"], A["prev"]), self._page_spin_widget(), (A["next"], A["last"]))
-        t.group("Zoom", A["zoom_in"], A["zoom_out"], (A["fit_width"], A["fit_page"], A["actual"]))
-        t.group("Rotate view", A["view_l"], A["view_r"])
-        # Edit
+        t.group("Print", A["print"])
+
         t = r.add("Edit")
-        t.group("Text", A["edit_text"], A["add_text"], A["delete_text"], A["redact"])
-        t.group("Insert", A["insert_image"], A["signature"])
-        t.group("Translate", A["translate"])
-        t.group("History", A["undo"], A["redo"], A["show_hist"])
-        # Annotate
-        t = r.add("Annotate")
-        t.group("Text markup", A["highlight"], A["underline"], A["strike"], A["hlnote"])
-        t.group("Draw", A["t_pen"], A["t_pen_hl"], (A["t_line"], A["t_arrow"]), (A["t_rect"], A["t_ellipse"]))
-        t.group("Comment", A["t_note"], A["show_mk"])
-        t.group("Style", self._style_widget())
-        # Pages
-        t = r.add("Pages")
-        t.group("Organise", A["del_pages"], A["ins_blank"], A["ins_pdf"], A["extract"])
-        t.group("Rotate", A["rot_l"], A["rot_r"])
-        t.group("Order", A["up"], A["down"])
-        t.group("Split / merge", A["split"], A["merge"])
-        # Sign & stamp
-        t = r.add("Sign && Stamp")
-        t.group("Place", A["signature"], A["date_stamp"], A["insert_image"])
+        t.group("Text", A["edit_text"], A["add_text"], (A["delete_text"], A["redact"], A["copy"]))
+        t.group("Insert", A["insert_image"], A["table"], A["signature"], (A["date_stamp"],))
         t.group("Stamp settings", self._stamp_widget())
-        # Measure
+        t.group("Translate", A["translate"])
+        t.group("History", A["show_hist"], (A["undo"], A["redo"]))
+
+        t = r.add("Annotate")
+        t.group("Text markup", A["highlight"], (A["underline"], A["strike"], A["hlnote"]))
+        t.group("Draw", A["t_pen"], A["t_pen_hl"], (A["t_line"], A["t_arrow"]), (A["t_rect"], A["t_ellipse"]))
+        t.group("Comment", A["t_note"], (A["show_mk"],))
+        t.group("Style", self._style_widget())
+
+        t = r.add("Pages")
+        t.group("Organise", A["del_pages"], A["extract"], (A["ins_blank"], A["ins_pdf"]))
+        t.group("Rotate", (A["rot_l"], A["rot_r"]))
+        t.group("Order", (A["up"], A["down"]))
+        t.group("Split / merge", A["split"], A["merge"])
+        t.group("Convert", A["images_pdf"])
+
         t = r.add("Measure")
         t.group("Scale", A["t_calib"], A["ratio"], self._scale_widget())
-        t.group("Measure", A["t_len"], A["t_area"], A["snap"])
+        t.group("Measure", A["t_len"], A["t_area"], (A["snap"],))
         t.group("Count", A["t_count"], self._count_widget())
-        t.group("Results", A["show_mk"], A["markups_csv"])
+        t.group("Results", A["show_mk"], (A["markups_csv"],))
         t.group("Revisions", A["compare"])
-        # View
+
         t = r.add("View")
-        t.group("Zoom", A["zoom_in"], A["zoom_out"], (A["fit_width"], A["fit_page"], A["actual"]))
+        t.group("Zoom", (A["zoom_in"], A["zoom_out"]), (A["fit_width"], A["fit_page"], A["actual"]))
+        t.group("Rotate view", (A["view_l"], A["view_r"]))
         t.group("Appearance", A["night"], A["dark"], A["fullscreen"])
-        t.group("Panels", A["show_nav"], A["show_bm"], A["show_layers"], A["show_hist"], A["show_mk"])
+        t.group("Panels", (A["show_nav"], A["show_bm"], A["show_layers"]), (A["show_hist"], A["show_mk"]))
+        t.group("Language", A["language"])
         r.setCurrentIndex(1)
 
     def _page_spin_widget(self):
@@ -547,10 +557,15 @@ class MainWindow(QMainWindow):
             e.acceptProposedAction()
 
     def dropEvent(self, e):
+        imgs = []
         for u in e.mimeData().urls():
             p = u.toLocalFile()
             if p.lower().endswith(".pdf"):
                 self.open_path(p)
+            elif p.lower().endswith((".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".gif", ".webp")):
+                imgs.append(p)
+        if imgs:
+            self.images_to_pdf(imgs)
 
     # ------------------------------------------------------------------
     # viewer events
@@ -641,6 +656,7 @@ class MainWindow(QMainWindow):
             return
         v.set_tool(name)
         hints = {"note": "Click where the note should go.", "text": "Click where the text should start.",
+                 "table": "Drag a box on the page where the table should go.",
                  "count": "Click on each item to count it. Choose what you count in the ribbon. Esc to stop.",
                  "print_area": "Drag a rectangle around the part you want to print.",
                  "len": "Click points along the line; double-click or Enter to finish. Shift = straight lines.",
@@ -1030,6 +1046,49 @@ class MainWindow(QMainWindow):
             wd.setValue(val)
             wd.blockSignals(False)
 
+    def set_language(self, code):
+        if code == self.store.get("lang", "en"):
+            return
+        self.store.set("lang", code)
+        self.store.save()
+        msg = ("The language will change when the program starts again. Restart now?" if code == "en" else
+               "ستتغير اللغة عند إعادة تشغيل البرنامج. إعادة التشغيل الآن؟")
+        if QMessageBox.question(self, APP_NAME, msg) == QMessageBox.Yes and self.close():
+            from PySide6.QtCore import QProcess
+            args = sys.argv[1:] if getattr(sys, "frozen", False) else sys.argv
+            QProcess.startDetached(sys.executable, args)
+
+    def images_to_pdf(self, files=()):
+        d = dialogs.ImagesToPdfDialog(self, files, can_insert=self.cur() is not None)
+        if d.exec() != QDialog.Accepted or not d.files():
+            return
+        v = self.cur()
+        if d.insert_into_current and v:
+            fd, tmp = tempfile.mkstemp(suffix=".pdf")
+            os.close(fd)
+            d.build(out=tmp).close()
+            v.insert_from_pdf(tmp, v.current_page())
+            os.remove(tmp)
+            return
+        first = Path(d.files()[0])
+        dst, _ = QFileDialog.getSaveFileName(self, "Save PDF", str(first.with_name(first.stem + ".pdf")), "PDF (*.pdf)")
+        if not dst:
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            d.build(out=dst).close()
+        finally:
+            QApplication.restoreOverrideCursor()
+        self.open_path(dst)
+
+    def insert_table(self):
+        v = self.need()
+        if not v:
+            return
+        d = dialogs.TableDialog(self)
+        if d.exec() == QDialog.Accepted:
+            v.begin_table(d.spec())
+
     def show_shortcuts(self):
         rows = [("Open a file", "Ctrl+O"), ("Save", "Ctrl+S"), ("Save as", "Ctrl+Shift+S"), ("Print", "Ctrl+P"),
                 ("Close file", "Ctrl+W"), ("Find in the file", "Ctrl+F"), ("Undo / Redo", "Ctrl+Z / Ctrl+Y"),
@@ -1191,6 +1250,8 @@ def main():
     app.setOrganizationName("D&A")
     app.setStyle("Fusion")
     store = Store()
+    import i18n
+    i18n.install(app, store.get("lang", "en"))
     w = MainWindow(store)
     w.showMaximized()
     QTimer.singleShot(800, w.whats_new)

@@ -1,3 +1,6 @@
-- Keyboard shortcuts list: File → Shortcuts (F1)
-- The version number is shown at the bottom right of the window
-- After an update, a window shows what changed
+- Arabic interface: View → Language → العربية
+- Text box: several lines, direction (right-to-left / left-to-right), alignment, Arabic digits ١٢٣
+- Round stamps: Signature / stamp → New round stamp
+- Images to PDF: File → Images to PDF (or drag photos onto the window), several images per page
+- Insert tables: Edit → Table (paste from Excel works)
+- Simpler ribbon with 7 tabs; double-click a tab to hide the buttons

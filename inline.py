@@ -2,7 +2,7 @@
 The box can be moved (Move handle), widened (right edge) and its font / size / colour changed."""
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QKeySequence, QShortcut, QTextOption
-from PySide6.QtWidgets import (QColorDialog, QFontComboBox, QFrame, QHBoxLayout, QLabel, QPlainTextEdit,
+from PySide6.QtWidgets import (QColorDialog, QComboBox, QFontComboBox, QFrame, QHBoxLayout, QLabel, QPlainTextEdit,
                                QPushButton, QSpinBox, QToolButton, QVBoxLayout, QWidget)
 
 from util import is_rtl
@@ -66,7 +66,7 @@ class _Grip(QWidget):
 
 
 class InlineEditor(QFrame):
-    BAR_H = 36
+    BAR_H = 68
     BAR_W = 600
 
     def __init__(self, viewer, idx, rect, text, style, mode, fill):
@@ -85,9 +85,15 @@ class InlineEditor(QFrame):
         bar = QFrame()
         bar.setObjectName("inlineBar")
         bar.setFixedHeight(self.BAR_H)
-        h = QHBoxLayout(bar)
-        h.setContentsMargins(6, 2, 6, 2)
+        rows = QVBoxLayout(bar)
+        rows.setContentsMargins(6, 2, 6, 2)
+        rows.setSpacing(2)
+        h = QHBoxLayout()
         h.setSpacing(4)
+        h2 = QHBoxLayout()
+        h2.setSpacing(4)
+        rows.addLayout(h)
+        rows.addLayout(h2)
         h.addWidget(_Handle(self))
         self.font_box = QFontComboBox()
         self.font_box.setFixedWidth(170)
@@ -136,6 +142,38 @@ class InlineEditor(QFrame):
         cancel.clicked.connect(lambda: self.viewer.close_inline(False))
         h.addWidget(ok)
         h.addWidget(cancel)
+
+        # second row: direction, alignment, digits
+        self.dir_box = QComboBox()
+        self.dir_box.addItem("Direction: auto", "auto")
+        self.dir_box.addItem("Right to left  ←", "rtl")
+        self.dir_box.addItem("Left to right  →", "ltr")
+        self.dir_box.setCurrentIndex(max(0, self.dir_box.findData(self.style.get("dir", "auto"))))
+        self.dir_box.currentIndexChanged.connect(self._style_changed)
+        h2.addWidget(self.dir_box)
+        self.align_btns = {}
+        for key, sym, tip in (("left", "⇤", "Align left"), ("center", "⇔", "Centre"), ("right", "⇥", "Align right"),
+                              ("justify", "☰", "Justify")):
+            b = QToolButton()
+            b.setText(sym)
+            b.setToolTip(tip)
+            b.setCheckable(True)
+            b.setFixedSize(32, 24)
+            b.setChecked(self.style.get("align") == key)
+            b.clicked.connect(lambda on, k=key: self._set_align(k if on else "auto"))
+            self.align_btns[key] = b
+            h2.addWidget(b)
+        self.digits = QComboBox()
+        self.digits.addItem("Digits as typed", "auto")
+        self.digits.addItem("Digits 123", "western")
+        self.digits.addItem("Digits ١٢٣", "arabic")
+        self.digits.setCurrentIndex(max(0, self.digits.findData(self.style.get("digits", "auto"))))
+        self.digits.currentIndexChanged.connect(self._style_changed)
+        h2.addWidget(self.digits)
+        h2.addStretch()
+        hint = QLabel("Enter = new line")
+        hint.setStyleSheet("color: palette(mid);")
+        h2.addWidget(hint)
         bar.setStyleSheet("QFrame#inlineBar { background: palette(window); border: 1px solid palette(mid); }")
         lay.addWidget(bar)
 
@@ -148,7 +186,17 @@ class InlineEditor(QFrame):
         self.edit.document().setDocumentMargin(0)
         self.edit.setPlainText(text)
         self.edit.textChanged.connect(self._changed)
-        lay.addWidget(self.edit)
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(0)
+        self.pad = QWidget()            # keeps the text box exactly where the text goes, even when the bar is moved
+        self.pad.setFixedWidth(0)
+        self.pad.setAttribute(Qt.WA_TransparentForMouseEvents)
+        row.addWidget(self.pad)
+        row.addWidget(self.edit)
+        row.addStretch()
+        lay.addLayout(row)
+        self.setAttribute(Qt.WA_TranslucentBackground)
         self.grip = _Grip(self)
 
         QShortcut(QKeySequence("Ctrl+Return"), self, activated=lambda: self.viewer.close_inline(True))
@@ -167,6 +215,13 @@ class InlineEditor(QFrame):
         self._style_changed()
         self.edit.setFocus()
 
+    def _set_align(self, key):
+        for k, b in self.align_btns.items():
+            b.setChecked(k == key)
+        self.style["align"] = key
+        self._style_changed()
+        self.edit.setFocus()
+
     def _pick_color(self):
         c = QColorDialog.getColor(_rgb(self.style["color"]), self, "Text colour")
         if c.isValid():
@@ -178,6 +233,9 @@ class InlineEditor(QFrame):
         self.style["size"] = float(self.size.value())
         self.style["bold"] = self.bold.isChecked()
         self.style["italic"] = self.italic.isChecked()
+        if hasattr(self, "dir_box"):
+            self.style["dir"] = self.dir_box.currentData()
+            self.style["digits"] = self.digits.currentData()
         c = _rgb(self.style["color"])
         self.color_btn.setStyleSheet(f"background:{c.name()}; border:1px solid #888; border-radius:4px;")
         z = self.viewer.zoom
@@ -190,25 +248,44 @@ class InlineEditor(QFrame):
         fill = _rgb(self.fill)
         self.edit.setStyleSheet(f"QPlainTextEdit {{ background: {fill.name()}; color: {c.name()}; "
                                 f"selection-background-color: #3390FF; selection-color: white; }}")
+        if hasattr(self, "edit"):
+            self._changed()
         self.reposition()
 
     def _changed(self):
+        from util import convert_digits
         t = self.edit.toPlainText()
-        rtl = is_rtl(t)
+        t2 = convert_digits(t, self.style.get("digits", "auto"))
+        if t2 != t:            # show the chosen digits while typing (same length, so the cursor stays)
+            cur = self.edit.textCursor()
+            pos = cur.position()
+            self.edit.blockSignals(True)
+            self.edit.setPlainText(t2)
+            self.edit.blockSignals(False)
+            cur = self.edit.textCursor()
+            cur.setPosition(min(pos, len(t2)))
+            self.edit.setTextCursor(cur)
+            t = t2
+        d = self.style.get("dir", "auto")
+        rtl = is_rtl(t) if d == "auto" else d == "rtl"
         opt = self.edit.document().defaultTextOption()
         opt.setTextDirection(Qt.RightToLeft if rtl else Qt.LeftToRight)
-        opt.setAlignment(Qt.AlignRight if rtl else Qt.AlignLeft)
+        al = self.style.get("align", "auto")
+        qal = {"left": Qt.AlignLeft, "center": Qt.AlignHCenter, "right": Qt.AlignRight, "justify": Qt.AlignJustify}
+        opt.setAlignment(qal.get(al, Qt.AlignRight if rtl else Qt.AlignLeft) | Qt.AlignAbsolute)
         self.edit.document().setDefaultTextOption(opt)
         self._fit_height()
 
     def _fit_height(self):
         z = self.viewer.zoom
         self.edit.document().setTextWidth(self.edit.viewport().width())
-        h = self.edit.document().size().height()
+        # a plain-text document measures its height in lines (wrapped lines included)
+        lines = max(1.0, self.edit.document().size().height())
+        h = lines * self.edit.fontMetrics().lineSpacing() + 4
         min_h = self.pt.height() * z if self.mode == "edit" else self.style["size"] * 1.5 * z
         self.edit.setFixedHeight(int(max(min_h, h + 4)))
         self.setFixedSize(self.width(), self.BAR_H + self.edit.height())
-        self.grip.setGeometry(self.edit.width() - 7, self.BAR_H, 7, self.edit.height())
+        self.grip.setGeometry(self.pad.width() + self.edit.width() - 7, self.BAR_H, 7, self.edit.height())
         self.grip.raise_()
 
     # ---- position ----
@@ -229,10 +306,14 @@ class InlineEditor(QFrame):
         z = self.viewer.zoom
         page = self.viewer.pages[self.idx]
         edit_w = max(60, int(self.pt.width() * z))
+        ex = int(self.pt.x() * z)                       # where the text box must be
         w = max(edit_w, self.BAR_W)
-        x = max(0, min(int(self.pt.x() * z), page.width() - w))
+        x = max(0, min(ex, page.width() - w))
+        off = max(0, ex - x)
+        w = max(w, off + edit_w)
         y = max(0, int(self.pt.y() * z) - self.BAR_H)
         self.edit.setFixedWidth(edit_w)
+        self.pad.setFixedWidth(off)
         self.setFixedWidth(w)
         self.move(x, y)
         self._fit_height()
@@ -245,4 +326,6 @@ class InlineEditor(QFrame):
         return QRectF(g.x() / z, g.y() / z, self.edit.width() / z, self.edit.height() / z)
 
     def apply(self):
-        self.viewer.inline_apply(self, self.edit.toPlainText(), dict(self.style), self.geometry_pt())
+        from util import convert_digits
+        text = convert_digits(self.edit.toPlainText(), self.style.get("digits", "auto"))
+        self.viewer.inline_apply(self, text, dict(self.style), self.geometry_pt())

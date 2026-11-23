@@ -18,6 +18,17 @@ def _button(action, big):
         b.setIconSize(QSize(18, 18))
     if action.menu():
         b.setPopupMode(QToolButton.InstantPopup)
+    if big:
+        # long names on two lines instead of being cut ("Signa...stamp")
+        def wrap():
+            t = action.text().replace("&", "")
+            if len(t) > 10 and " " in t:
+                mid = len(t) / 2
+                cut = min((i for i, ch in enumerate(t) if ch == " "), key=lambda i: abs(i - mid))
+                t = t[:cut] + "\n" + t[cut + 1:]
+            b.setText(t)
+        wrap()
+        action.changed.connect(wrap)
     return b
 
 
@@ -67,8 +78,17 @@ class Ribbon(QTabWidget):
         self.setObjectName("ribbon")
         self.setDocumentMode(True)
         self.setFixedHeight(156)
+        self.collapsed = False
+        self.tabBarDoubleClicked.connect(lambda *_: self.toggle())
+        self.setToolTip("")
+
+    def toggle(self):
+        """Double-click a tab to hide / show the buttons (more room for the drawing)."""
+        self.collapsed = not self.collapsed
+        self.setFixedHeight(self.tabBar().sizeHint().height() + 2 if self.collapsed else 156)
 
     def add(self, name):
+        from i18n import tr
         t = RibbonTab()
         sa = QScrollArea()
         sa.setWidget(t)
@@ -76,5 +96,5 @@ class Ribbon(QTabWidget):
         sa.setFrameShape(QFrame.NoFrame)
         sa.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         sa.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        self.addTab(sa, name)
+        self.addTab(sa, tr(name))
         return t

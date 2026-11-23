@@ -14,14 +14,17 @@ UPDATE_REPO = "AlnuamanM/DA-PDF-Reader-releases"
 
 # Shown once after the program was updated to this version.
 WHATS_NEW = [
-    "Keyboard shortcuts list: File → Shortcuts",
-    "The version number is shown at the bottom right of the window",
-    "After an update, this window shows what changed",
+    "Arabic interface: View → Language → العربية",
+    "Text box: several lines, direction (right-to-left / left-to-right), alignment, Arabic digits ١٢٣",
+    "Round stamps: Signature / stamp → New round stamp",
+    "Images to PDF: File → Images to PDF (or drag photos onto the window), several per page",
+    "Insert tables: Edit → Table",
+    "Simpler ribbon with 7 tabs. Double-click a tab to hide the buttons",
 ]
 
 # Shown in Help > About and on the home page. Edit these lines to change the credits.
 CREDITS = {
-    "version": "3.6",
+    "version": "3.7",
     "name_en": "Architect Al-Nu'man Munther",
     "name_ar": "المهندس المعماري النعمان منذر",
     "title_en": "Engineer &amp; Project Manager",
@@ -43,6 +46,18 @@ def sub_dir(name):
     p = app_data() / name
     p.mkdir(parents=True, exist_ok=True)
     return p
+
+
+_AR_DIGITS = str.maketrans("0123456789", "٠١٢٣٤٥٦٧٨٩")
+_EN_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+
+
+def convert_digits(text, mode="auto"):
+    if mode == "arabic":
+        return text.translate(_AR_DIGITS)
+    if mode == "western":
+        return text.translate(_EN_DIGITS)
+    return text
 
 
 def is_rtl(text):

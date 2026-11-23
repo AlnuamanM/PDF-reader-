@@ -21,7 +21,7 @@ import engineering as eng
 from fontfiles import find_font_file, guess_family
 from inline import InlineEditor
 from brand import DARK, LIGHT
-from util import APP_NAME, is_rtl
+from util import APP_NAME, convert_digits, is_rtl
 
 PAGE_GAP = 12
 MIN_ZOOM, MAX_ZOOM = 0.05, 16.0
@@ -31,7 +31,7 @@ MAX_UNDO_BYTES = 400 * 1024 * 1024
 MEASURE_TAG = "DA-M"
 LABEL_TAG = "DA-ML"
 
-DRAG_TOOLS = {"rect", "ellipse", "line", "arrow", "calib", "print_area"}
+DRAG_TOOLS = {"rect", "ellipse", "line", "arrow", "calib", "print_area", "table"}
 POLY_TOOLS = {"len", "area"}
 FREE_TOOLS = {"pen", "pen_hl"}
 CLICK_TOOLS = {"note", "text"}
@@ -143,6 +143,7 @@ class Viewer(QScrollArea):
         self.tool = None
         self.pending_image = None       # QImage for the 'image' tool (signature / stamp / picture)
         self.stamp_angle = 0.0
+        self.pending_table = None
         self.ghost = None
         self.inline = None
         self.draft = None
@@ -170,6 +171,7 @@ class Viewer(QScrollArea):
         self.setWidget(self.container)
         self.setWidgetResizable(False)
         self.setAlignment(Qt.AlignHCenter)
+        self.setLayoutDirection(Qt.LeftToRight)     # the page area is never mirrored, also in Arabic
         self.verticalScrollBar().valueChanged.connect(self._scrolled)
         self.setFocusPolicy(Qt.StrongFocus)
         self.set_night(False)
@@ -691,6 +693,8 @@ class Viewer(QScrollArea):
                 if t == "calib":
                     self.requestCalibrate.emit(idx, eng.dist(p0, p1))
                     self._calib_page = idx
+                elif t == "table":
+                    self.commit_table(idx, pymupdf.Rect(p0, p1).normalize())
                 elif t == "print_area":
                     self.set_tool(None)
                     r = pymupdf.Rect(p0, p1).normalize()
@@ -825,6 +829,19 @@ class Viewer(QScrollArea):
         pen.setJoinStyle(Qt.RoundJoin)
         p.setBrush(Qt.NoBrush)
         S = lambda q: QPointF(q[0] * z, q[1] * z)
+        if kind == "table" and self.pending_table:
+            r = QRectF(S(pts[0]), S(pts[1])).normalized()
+            rows, cols = len(self.pending_table["cells"]), len(self.pending_table["cells"][0])
+            p.setPen(QPen(QColor("#1A73E8"), 1, Qt.DashLine))
+            p.setBrush(Qt.NoBrush)
+            p.drawRect(r)
+            for i in range(1, rows):
+                y = r.top() + r.height() * i / rows
+                p.drawLine(QPointF(r.left(), y), QPointF(r.right(), y))
+            for j in range(1, cols):
+                x = r.left() + r.width() * j / cols
+                p.drawLine(QPointF(x, r.top()), QPointF(x, r.bottom()))
+            return
         if kind == "print_area":
             p.setPen(QPen(QColor("#1A73E8"), 2, Qt.DashLine))
             p.setBrush(QColor(26, 115, 232, 30))
@@ -1253,9 +1270,12 @@ class Viewer(QScrollArea):
     # -- text: add, edit, delete, redact --------------------------------
     @staticmethod
     def _put_text(pg, rect, text, size=12, color=(0, 0, 0), bold=False, italic=False, family="sans-serif",
-                  nowrap=False, rotate=0, font=None):
-        """font: name of an installed font family to embed (None = built-in generic family)."""
-        rtl = is_rtl(text)
+                  nowrap=False, rotate=0, font=None, direction="auto", align="auto", digits="auto"):
+        """font: name of an installed font family to embed (None = built-in generic family).
+        direction: auto / rtl / ltr.  align: auto / left / center / right / justify.
+        digits: auto (keep as typed) / western (123) / arabic (١٢٣)."""
+        text = convert_digits(text, digits)
+        rtl = is_rtl(text) if direction == "auto" else direction == "rtl"
         arch, face = None, ""
         if font:
             path = find_font_file(font, bold, italic)
@@ -1268,7 +1288,10 @@ class Viewer(QScrollArea):
                 except Exception:
                     arch, face = None, ""
         body = html.escape(text).replace("\n", "<br>")
-        body = f'<p dir="rtl">{body}</p>' if rtl else f"<p>{body}</p>"
+        if rtl and align in ("left", "right"):     # MuPDF mirrors left/right inside right-to-left paragraphs
+            align = "right" if align == "left" else "left"
+        al = "" if align in ("auto", None) else f' style="text-align:{align}"'
+        body = f'<p dir="{"rtl" if rtl else "ltr"}"{al}>{body}</p>'
         c = tuple(round(v * 255) for v in color)
         css = (f"{face}p {{ margin:0; font-size:{size}pt; color: rgb{c}; font-family:{family}; "
                f"font-weight:{'bold' if bold else 'normal'}; font-style:{'italic' if italic else 'normal'}; "
@@ -1389,7 +1412,8 @@ class Viewer(QScrollArea):
                 wrap = True
             box_un = box * self.doc_derot(idx)
             self._put_text(pg, box_un, new_text, size, color, bold, italic, family, nowrap=wrap, rotate=R,
-                           font=style.get("font"))
+                           font=style.get("font"), direction=style.get("dir", "auto"),
+                           align=style.get("align", "auto"), digits=style.get("digits", "auto"))
         self._derot_cache = {idx: self.doc[idx].derotation_matrix}
         self.mutate(fn, f"Edit text (p.{idx + 1})")
 
@@ -1426,7 +1450,8 @@ class Viewer(QScrollArea):
         o = self.opts()
         style = dict(size=float(o.get("text_size", 12)), color=tuple(o.get("text_color", (0, 0, 0))),
                      bold=bool(o.get("text_bold", False)), italic=bool(o.get("text_italic", False)),
-                     family="sans-serif", font=o.get("text_font"), font_display=o.get("text_font"))
+                     family="sans-serif", font=o.get("text_font"), font_display=o.get("text_font"),
+                     dir=o.get("text_dir", "auto"), align=o.get("text_align", "auto"), digits=o.get("text_digits", "auto"))
         pw = self.page_sizes[idx][0]
         w = min(280.0, max(120.0, pw - pt.x() - 12))
         x = min(pt.x(), pw - w - 6) if pt.x() + w > pw - 6 else pt.x()
@@ -1458,7 +1483,8 @@ class Viewer(QScrollArea):
                         if not fname and sp["text"].strip():
                             fname = sp["font"]
         shown = guess_family(fname, QFontDatabase.families())
-        style = dict(size=size, color=color, bold=bold, italic=italic, family=family, font=None, font_display=shown)
+        style = dict(size=size, color=color, bold=bold, italic=italic, family=family, font=None, font_display=shown,
+                     dir="auto", align="auto", digits=self.opts().get("text_digits", "auto"))
         self.inline = InlineEditor(self, idx, rect, text, style, "edit", fill)
         self.inline.sel = self.sel
         return True
@@ -1482,6 +1508,8 @@ class Viewer(QScrollArea):
         o["text_bold"], o["text_italic"] = style["bold"], style["italic"]
         if style.get("font"):
             o["text_font"] = style["font"]
+        o["text_dir"], o["text_align"] = style.get("dir", "auto"), style.get("align", "auto")
+        o["text_digits"] = style.get("digits", "auto")
         text = text.rstrip()
         if not text.strip():
             return
@@ -1501,7 +1529,8 @@ class Viewer(QScrollArea):
 
         def fn(doc):
             self._put_text(doc[idx], box_un, text, size, style["color"], style["bold"], style["italic"], rotate=R,
-                           font=style.get("font"))
+                           font=style.get("font"), direction=style.get("dir", "auto"),
+                           align=style.get("align", "auto"), digits=style.get("digits", "auto"))
         self.mutate(fn, f"Add text (p.{idx + 1})")
 
     def doc_derot(self, idx):
@@ -1706,6 +1735,64 @@ class Viewer(QScrollArea):
     # ------------------------------------------------------------------
     # count tool
     # ------------------------------------------------------------------
+    def begin_table(self, spec):
+        self.pending_table = spec
+        self.set_tool("table")
+        self.message.emit("Drag a box on the page where the table should go. Esc cancels.")
+
+    def commit_table(self, idx, rect):
+        """rect: view coordinates. Lines are drawn as vectors, each cell's text is fitted into its cell."""
+        spec = self.pending_table
+        self.set_tool(None)
+        self.pending_table = None
+        if not spec or rect.width < 10 or rect.height < 6:
+            return
+        cells = spec["cells"]
+        rows, cols = len(cells), len(cells[0])
+        dm = self.doc[idx].derotation_matrix
+        R = self.total_rotation(idx)
+        rtl = spec.get("rtl")
+        rh, cw = rect.height / rows, rect.width / cols
+        lw = float(spec.get("width", 0.8))
+        line, head_bg = tuple(spec["line"]), tuple(spec["head_bg"])
+        size = float(spec["size"])
+
+        def cell_rect(i, j):
+            jj = cols - 1 - j if rtl else j
+            return pymupdf.Rect(rect.x0 + jj * cw, rect.y0 + i * rh, rect.x0 + (jj + 1) * cw, rect.y0 + (i + 1) * rh)
+
+        def fn(doc):
+            pg = doc[idx]
+            sh = pg.new_shape()
+            if spec.get("header"):
+                hr = pymupdf.Rect(rect.x0, rect.y0, rect.x1, rect.y0 + rh) * dm
+                sh.draw_rect(hr.normalize())
+                sh.finish(color=None, fill=head_bg, width=0)
+            sh.draw_rect((rect * dm).normalize())
+            for i in range(1, rows):
+                y = rect.y0 + i * rh
+                sh.draw_line(pymupdf.Point(rect.x0, y) * dm, pymupdf.Point(rect.x1, y) * dm)
+            for j in range(1, cols):
+                x = rect.x0 + j * cw
+                sh.draw_line(pymupdf.Point(x, rect.y0) * dm, pymupdf.Point(x, rect.y1) * dm)
+            sh.finish(color=line, width=lw)
+            sh.commit()
+            for i in range(rows):
+                for j in range(cols):
+                    t = (cells[i][j] or "").strip()
+                    if not t:
+                        continue
+                    cr = cell_rect(i, j)
+                    pad = min(3.0, cw * 0.08)
+                    # vertically centred: a box of one text height in the middle of the cell
+                    lines = t.count("\n") + 1
+                    th = min(cr.height - 2, size * 1.35 * lines)
+                    box = pymupdf.Rect(cr.x0 + pad, cr.y0 + (cr.height - th) / 2, cr.x1 - pad, cr.y0 + (cr.height + th) / 2)
+                    al = "center" if spec.get("align") == "center" else ("right" if (rtl or is_rtl(t)) else "left")
+                    self._put_text(pg, box * dm, t, size, (0, 0, 0), bool(spec.get("header") and i == 0), False,
+                                   rotate=R, direction="rtl" if (rtl or is_rtl(t)) else "ltr", align=al)
+        self.mutate(fn, f"Table {rows}×{cols} (p.{idx + 1})")
+
     def count_totals(self):
         tot = {}
         for m in self.list_markups():

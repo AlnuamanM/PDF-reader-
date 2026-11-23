@@ -61,7 +61,7 @@ QTabWidget#ribbon > QTabBar::tab:first {{ background: {t['accent']}; color: {t['
 QTabWidget#ribbon > QTabBar::tab:first:hover {{ background: {t['accent']}; }}
 QFrame#ribbonGroup {{ border: none; border-right: 1px solid {t['border']}; }}
 QLabel#groupLabel {{ color: {t['muted']}; font-size: 11px; padding: 0 0 2px 0; }}
-QToolButton#big {{ padding: 4px 4px 2px 4px; min-width: 64px; }}
+QToolButton#big {{ padding: 3px 4px 2px 4px; min-width: 60px; }}
 QToolButton#small {{ padding: 2px 6px; text-align: left; }}
 
 /* ---------- document tabs ---------- */

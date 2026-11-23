@@ -1,11 +1,13 @@
 """Dialogs: text, split, merge, print, export, signatures & stamps, scale, properties."""
 import datetime
+import math
 import os
 from pathlib import Path
 
 import pymupdf
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QPointF, QRect, QRectF, QSize, Qt, QThread, Signal
-from PySide6.QtGui import (QColor, QFont, QFontMetricsF, QImage, QPainter, QPainterPath, QPen, QPixmap)
+from PySide6.QtGui import (QColor, QFont, QFontMetricsF, QIcon, QImage, QPainter, QPainterPath, QPen, QPixmap,
+                           QTransform)
 from PySide6.QtPrintSupport import QPrintDialog, QPrinter
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QColorDialog, QComboBox,
                                QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout, QHBoxLayout,
@@ -595,7 +597,8 @@ class StampLibrary(QDialog):
         lay.addWidget(self.list)
         row = QHBoxLayout()
         for text, fn in (("Draw signature…", self.draw), ("Import image…", self.import_image),
-                         ("New text stamp…", self.new_stamp), ("Delete", self.delete)):
+                         ("New text stamp…", self.new_stamp), ("New round stamp…", self.new_round),
+                         ("Delete", self.delete)):
             b = QPushButton(text)
             b.clicked.connect(fn)
             row.addWidget(b)
@@ -673,6 +676,11 @@ class StampLibrary(QDialog):
         d = TextStampDialog(self)
         if d.exec() == QDialog.Accepted:
             self._save(d.image(), d.text.text().strip()[:30] or "Stamp")
+
+    def new_round(self):
+        d = RoundStampDialog(self)
+        if d.exec() == QDialog.Accepted:
+            self._save(d.image(), (d.top.text().strip() or d.center.toPlainText().strip() or "Round stamp")[:30])
 
     def delete(self):
         it = self.list.currentItem()
@@ -988,3 +996,519 @@ class AboutDialog(QDialog):
         bb.rejected.connect(self.reject)
         bb.button(QDialogButtonBox.Close).clicked.connect(self.accept)
         lay.addWidget(bb)
+
+
+
+# --------------------------------------------------------------------------
+# round (circular) stamp
+# --------------------------------------------------------------------------
+def _arc_path(text, font, r_base, top=True, max_angle=math.radians(150)):
+    """Text bent along a circle. The text is shaped first (correct for Arabic), then its outline is bent."""
+    path = QPainterPath()
+    if not text:
+        return path
+    f = QFont(font)
+    for _ in range(12):
+        path = QPainterPath()
+        path.addText(0, 0, f, text)
+        w = path.boundingRect().width()
+        if w <= r_base * max_angle or f.pixelSize() < 8:
+            break
+        f.setPixelSize(int(f.pixelSize() * 0.92))
+    br = path.boundingRect()
+    cx = br.center().x()
+    for i in range(path.elementCount()):
+        e = path.elementAt(i)
+        x, y = e.x - cx, e.y
+        if top:
+            th = -math.pi / 2 + x / r_base
+            rad = r_base - y
+        else:
+            th = math.pi / 2 - x / r_base
+            rad = r_base + y
+        path.setElementPositionAt(i, rad * math.cos(th), rad * math.sin(th))
+    return path
+
+
+def render_round_stamp(top, center_lines, bottom, color, double=True, stars=True, size=600):
+    """A circular stamp: text around the top and bottom, lines in the middle."""
+    img = QImage(size, size, QImage.Format_ARGB32)
+    img.fill(Qt.transparent)
+    p = QPainter(img)
+    p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
+    p.translate(size / 2, size / 2)
+    c = QColor(color)
+    R = size / 2 - 8
+    p.setPen(QPen(c, size * 0.018))
+    p.setBrush(Qt.NoBrush)
+    p.drawEllipse(QPointF(0, 0), R, R)
+    inner = R * 0.68
+    if double:
+        p.setPen(QPen(c, size * 0.009))
+        p.drawEllipse(QPointF(0, 0), R * 0.93, R * 0.93)
+    p.setPen(QPen(c, size * 0.010))
+    p.drawEllipse(QPointF(0, 0), inner, inner)
+    band = (R * (0.93 if double else 1.0)) - inner
+    f = QFont("Arial")
+    f.setBold(True)
+    f.setPixelSize(int(band * 0.58))
+    fm = QFontMetricsF(f)
+    p.setPen(Qt.NoPen)
+    p.setBrush(c)
+    # top text: baseline a little above the inner circle; bottom text: baseline a little inside the outer ring
+    p.drawPath(_arc_path(top, f, inner + band * 0.24, True, math.radians(160 if not bottom else 140)))
+    p.drawPath(_arc_path(bottom, f, inner + band * 0.24 + fm.ascent() * 0.75, False, math.radians(110)))
+    if stars and top and bottom:
+        sf = QFont(f)
+        for ang in (0, 180):
+            p.save()
+            p.rotate(ang)
+            star = QPainterPath()
+            star.addText(0, 0, sf, "★")
+            b = star.boundingRect()
+            p.translate(inner + band / 2 - b.center().x() * 0 , 0)
+            p.drawPath(star.translated(-b.center().x(), -b.center().y()))
+            p.restore()
+    # centre lines
+    lines = [l for l in center_lines if l.strip()]
+    if lines:
+        cf = QFont("Arial")
+        cf.setBold(True)
+        px = inner * (0.42 if len(lines) == 1 else 0.30 if len(lines) == 2 else 0.22)
+        cf.setPixelSize(int(px))
+        fmc = QFontMetricsF(cf)
+        widest = max(fmc.horizontalAdvance(l) for l in lines)
+        if widest > inner * 1.6:
+            cf.setPixelSize(int(px * inner * 1.6 / widest))
+            fmc = QFontMetricsF(cf)
+        h = fmc.height()
+        y = -h * len(lines) / 2
+        p.setFont(cf)
+        p.setPen(c)
+        for l in lines:
+            p.drawText(QRectF(-inner, y, 2 * inner, h), Qt.AlignCenter, l)
+            y += h
+    p.end()
+    return img
+
+
+class RoundStampDialog(QDialog):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setWindowTitle("New round stamp")
+        self.setMinimumWidth(520)
+        root = QHBoxLayout(self)
+        form = QFormLayout()
+        self.top = QLineEdit("D&A ENGINEERING OFFICE")
+        self.center = QPlainTextEdit("APPROVED")
+        self.center.setFixedHeight(64)
+        self.bottom = QLineEdit("BASRA - IRAQ")
+        self.date = QCheckBox("Add today's date in the middle")
+        self.double = QCheckBox("Double ring")
+        self.double.setChecked(True)
+        self.stars = QCheckBox("Stars between top and bottom")
+        self.stars.setChecked(True)
+        self.col = color_button("#1A3E9E")
+        form.addRow("Top text", self.top)
+        form.addRow("Middle", self.center)
+        form.addRow("Bottom text", self.bottom)
+        form.addRow("", self.date)
+        form.addRow("", self.double)
+        form.addRow("", self.stars)
+        form.addRow("Colour", self.col)
+        form.addRow(_buttons(self, "Save stamp"))
+        root.addLayout(form, 1)
+        self.prev = QLabel()
+        self.prev.setFixedSize(230, 230)
+        self.prev.setAlignment(Qt.AlignCenter)
+        root.addWidget(self.prev)
+        for w in (self.top, self.bottom):
+            w.textChanged.connect(self.update_preview)
+        self.center.textChanged.connect(self.update_preview)
+        for w in (self.date, self.double, self.stars):
+            w.toggled.connect(self.update_preview)
+        self.col.changed.connect(self.update_preview)
+        self.update_preview()
+
+    def image(self):
+        r, g, b = self.col.color()
+        lines = self.center.toPlainText().split("\n")
+        if self.date.isChecked():
+            lines.append(datetime.date.today().strftime("%d/%m/%Y"))
+        return render_round_stamp(self.top.text().strip(), lines, self.bottom.text().strip(),
+                                  QColor.fromRgbF(r, g, b), self.double.isChecked(), self.stars.isChecked())
+
+    def update_preview(self):
+        self.prev.setPixmap(QPixmap.fromImage(self.image()).scaled(220, 220, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+
+
+# --------------------------------------------------------------------------
+# images -> PDF
+# --------------------------------------------------------------------------
+IMG_FILTER = "Images (*.png *.jpg *.jpeg *.bmp *.tif *.tiff *.gif *.webp)"
+PAGE_SIZES = {"A4": (595.28, 841.89), "A3": (841.89, 1190.55), "A5": (419.53, 595.28), "Letter": (612, 792),
+              "Same as image": None}
+GRIDS = {1: (1, 1), 2: (1, 2), 3: (1, 3), 4: (2, 2), 6: (2, 3), 8: (2, 4), 9: (3, 3)}
+
+
+def images_to_pdf(files, page="A4", orient="auto", per_page=1, margin_mm=10, gap_mm=5, fit="fit",
+                  rotations=None, captions=False, out=None):
+    """Make a PDF from image files. Returns the pymupdf document (also saved to `out` when given)."""
+    rotations = rotations or {}
+    doc = pymupdf.open()
+    mm = 72 / 25.4
+    cols, rows = GRIDS.get(per_page, (1, 1))
+    for k in range(0, len(files), per_page):
+        group = files[k:k + per_page]
+        # sizes of the images (after the user's rotation)
+        infos = []
+        for f in group:
+            img = QImage(f)
+            if img.isNull():
+                raise ValueError(f"Could not read the image: {Path(f).name}")
+            rot = rotations.get(f, 0) % 360
+            if rot:
+                img = img.transformed(QTransform().rotate(rot))
+            if img.hasAlphaChannel():   # flatten on white (PDF viewers show transparency differently)
+                bg = QImage(img.size(), QImage.Format_RGB32)
+                bg.fill(Qt.white)
+                qp = QPainter(bg)
+                qp.drawImage(0, 0, img)
+                qp.end()
+                img = bg
+            infos.append((f, img))
+        size = PAGE_SIZES.get(page)
+        if size is None:   # page = image size (one image per page), 150 dpi feel
+            f, img = infos[0]
+            W, H = img.width() * 72 / 150, img.height() * 72 / 150
+            W, H = W + 2 * margin_mm * mm, H + 2 * margin_mm * mm
+            c, r = 1, 1
+        else:
+            w, h = size
+            land = False
+            if orient == "landscape":
+                land = True
+            elif orient == "auto":
+                if per_page == 1:
+                    land = infos[0][1].width() > infos[0][1].height()
+                else:
+                    land = sum(i.width() > i.height() for _, i in infos) > len(infos) / 2
+            W, H = (h, w) if land else (w, h)
+            c, r = (rows, cols) if land else (cols, rows)
+        pg = doc.new_page(width=W, height=H)
+        m, g = margin_mm * mm, gap_mm * mm
+        cap_h = 12 if captions else 0
+        cw = (W - 2 * m - (c - 1) * g) / c
+        ch = (H - 2 * m - (r - 1) * g) / r
+        for j, (f, img) in enumerate(infos):
+            if size is None and j > 0:
+                break
+            col, row = j % c, j // c
+            cell = pymupdf.Rect(m + col * (cw + g), m + row * (ch + g), m + col * (cw + g) + cw, m + row * (ch + g) + ch - cap_h)
+            iw, ih = img.width(), img.height()
+            if fit == "fill":
+                target = cell
+            else:
+                s = min(cell.width / iw, cell.height / ih)
+                tw, th = iw * s, ih * s
+                target = pymupdf.Rect(cell.x0 + (cell.width - tw) / 2, cell.y0 + (cell.height - th) / 2,
+                                      cell.x0 + (cell.width - tw) / 2 + tw, cell.y0 + (cell.height - th) / 2 + th)
+            data = _jpeg_or_png(img)
+            pg.insert_image(target, stream=data, keep_proportion=(fit != "fill"))
+            if captions:
+                pg.insert_htmlbox(pymupdf.Rect(cell.x0, cell.y1 + 1, cell.x1, cell.y1 + cap_h + 2),
+                                  f"<p>{html_escape(Path(f).stem)}</p>",
+                                  css="p{margin:0;font-size:8pt;text-align:center;font-family:sans-serif}", scale_low=0)
+    if out:
+        doc.save(out, garbage=3, deflate=True)
+    return doc
+
+
+def html_escape(t):
+    return t.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _jpeg_or_png(img):
+    """Photos as JPEG (small), drawings / screenshots as PNG (sharp)."""
+    ba = QByteArray()
+    buf = QBuffer(ba)
+    buf.open(QIODevice.WriteOnly)
+    small = img.scaled(64, 64)
+    colours = len({small.pixel(x, y) for x in range(small.width()) for y in range(small.height())})
+    if colours > 600:
+        img.save(buf, "JPEG", 90)
+    else:
+        img.save(buf, "PNG")
+    return bytes(ba)
+
+
+class ImagesToPdfDialog(QDialog):
+    """Pick images, put them in order, choose how many per page, and make a PDF."""
+
+    def __init__(self, parent, files=(), can_insert=False):
+        super().__init__(parent)
+        self.setWindowTitle("Images to PDF")
+        self.resize(900, 600)
+        self.rot = {}
+        self.insert_into_current = False
+        root = QHBoxLayout(self)
+        left = QVBoxLayout()
+        left.addWidget(QLabel("Drag to change the order. Double-click to rotate."))
+        self.list = QListWidget()
+        self.list.setViewMode(QListWidget.IconMode)
+        self.list.setIconSize(QSize(120, 120))
+        self.list.setGridSize(QSize(140, 160))
+        self.list.setResizeMode(QListWidget.Adjust)
+        self.list.setMovement(QListWidget.Snap)
+        self.list.setDragDropMode(QAbstractItemView.InternalMove)
+        self.list.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.list.itemDoubleClicked.connect(lambda it: self._rotate([it], 90))
+        self.list.model().rowsMoved.connect(lambda *_: self.update_preview())
+        left.addWidget(self.list, 1)
+        row = QHBoxLayout()
+        for text, fn in (("Add images…", self.add), ("Remove", self.remove),
+                         ("Rotate ↻", lambda: self._rotate(self.list.selectedItems(), 90)),
+                         ("Sort by name", self.sort_name)):
+            b = QPushButton(text)
+            b.clicked.connect(fn)
+            row.addWidget(b)
+        left.addLayout(row)
+        root.addLayout(left, 3)
+
+        side = QVBoxLayout()
+        form = QFormLayout()
+        self.page = QComboBox()
+        self.page.addItems(list(PAGE_SIZES))
+        self.orient = QComboBox()
+        self.orient.addItem("Automatic", "auto")
+        self.orient.addItem("Portrait", "portrait")
+        self.orient.addItem("Landscape", "landscape")
+        self.per = QComboBox()
+        for k in GRIDS:
+            self.per.addItem(f"{k} per page" if k > 1 else "1 per page", k)
+        self.fit = QComboBox()
+        self.fit.addItem("Fit (keep proportions)", "fit")
+        self.fit.addItem("Fill the cell (stretch)", "fill")
+        self.margin = QSpinBox()
+        self.margin.setRange(0, 50)
+        self.margin.setValue(10)
+        self.margin.setSuffix(" mm")
+        self.gap = QSpinBox()
+        self.gap.setRange(0, 50)
+        self.gap.setValue(5)
+        self.gap.setSuffix(" mm")
+        self.captions = QCheckBox("Write the file name under each image")
+        form.addRow("Page size", self.page)
+        form.addRow("Orientation", self.orient)
+        form.addRow("Layout", self.per)
+        form.addRow("Images", self.fit)
+        form.addRow("Margins", self.margin)
+        form.addRow("Gap", self.gap)
+        form.addRow(self.captions)
+        side.addLayout(form)
+        self.prev = QLabel()
+        self.prev.setFixedSize(260, 300)
+        self.prev.setAlignment(Qt.AlignCenter)
+        self.prev.setStyleSheet("background:#6E6A6A;")
+        side.addWidget(self.prev)
+        self.info = QLabel("")
+        side.addWidget(self.info)
+        side.addStretch()
+        b = QPushButton("Create PDF…")
+        b.setObjectName("primary")
+        b.clicked.connect(self.accept)
+        side.addWidget(b)
+        if can_insert:
+            b2 = QPushButton("Add as pages to the open file")
+            b2.clicked.connect(self._insert)
+            side.addWidget(b2)
+        c = QPushButton("Cancel")
+        c.clicked.connect(self.reject)
+        side.addWidget(c)
+        root.addLayout(side, 2)
+        for w in (self.page, self.orient, self.per, self.fit):
+            w.currentIndexChanged.connect(self.update_preview)
+        for w in (self.margin, self.gap):
+            w.valueChanged.connect(self.update_preview)
+        self.captions.toggled.connect(self.update_preview)
+        for f in files:
+            self._add_file(f)
+        self.update_preview()
+
+    def _insert(self):
+        self.insert_into_current = True
+        self.accept()
+
+    def _add_file(self, f):
+        img = QImage(f)
+        if img.isNull():
+            return
+        it = QListWidgetItem(QIcon(QPixmap.fromImage(img.scaled(240, 240, Qt.KeepAspectRatio, Qt.SmoothTransformation))),
+                             Path(f).name)
+        it.setData(Qt.UserRole, f)
+        it.setToolTip(f)
+        self.list.addItem(it)
+
+    def add(self):
+        fs, _ = QFileDialog.getOpenFileNames(self, "Choose images", "", IMG_FILTER)
+        for f in fs:
+            self._add_file(f)
+        self.update_preview()
+
+    def remove(self):
+        for it in self.list.selectedItems():
+            self.list.takeItem(self.list.row(it))
+        self.update_preview()
+
+    def sort_name(self):
+        self.list.sortItems()
+        self.update_preview()
+
+    def _rotate(self, items, deg):
+        for it in items:
+            f = it.data(Qt.UserRole)
+            self.rot[f] = (self.rot.get(f, 0) + deg) % 360
+            img = QImage(f).transformed(QTransform().rotate(self.rot[f]))
+            it.setIcon(QIcon(QPixmap.fromImage(img.scaled(240, 240, Qt.KeepAspectRatio, Qt.SmoothTransformation))))
+        self.update_preview()
+
+    def files(self):
+        return [self.list.item(i).data(Qt.UserRole) for i in range(self.list.count())]
+
+    def options(self):
+        return dict(page=self.page.currentText(), orient=self.orient.currentData(), per_page=self.per.currentData(),
+                    margin_mm=self.margin.value(), gap_mm=self.gap.value(), fit=self.fit.currentData(),
+                    rotations=dict(self.rot), captions=self.captions.isChecked())
+
+    def build(self, out=None, preview=False):
+        files = self.files()
+        if preview:
+            files = files[:self.per.currentData() or 1]
+        return images_to_pdf(files, out=out, **self.options())
+
+    def update_preview(self, *_):
+        per = self.per.currentData()
+        same = self.page.currentText() == "Same as image"
+        self.per.setEnabled(not same)
+        if same and per != 1:
+            self.per.setCurrentIndex(0)
+            return
+        n = self.list.count()
+        if not n:
+            self.prev.setText("Add images")
+            self.info.setText("")
+            return
+        try:
+            d = self.build(preview=True)
+            p = d[0]
+            z = min(250 / p.rect.width, 290 / p.rect.height)
+            pix = p.get_pixmap(matrix=pymupdf.Matrix(z, z), alpha=False)
+            img = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format_RGB888).copy()
+            self.prev.setPixmap(QPixmap.fromImage(img))
+            d.close()
+        except Exception as ex:  # noqa: BLE001
+            self.prev.setText(str(ex))
+        pages = n if same else -(-n // per)
+        self.info.setText(f"{n} image(s) → {pages} page(s)")
+
+
+# --------------------------------------------------------------------------
+# table
+# --------------------------------------------------------------------------
+class TableDialog(QDialog):
+    """Write a table; afterwards drag a box on the page to place it."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        from PySide6.QtWidgets import QTableWidget, QTableWidgetItem
+        self._Item = QTableWidgetItem
+        self.setWindowTitle("Insert table")
+        self.resize(760, 520)
+        lay = QVBoxLayout(self)
+        top = QHBoxLayout()
+        self.rows = QSpinBox()
+        self.rows.setRange(1, 60)
+        self.rows.setValue(4)
+        self.cols = QSpinBox()
+        self.cols.setRange(1, 20)
+        self.cols.setValue(3)
+        self.rows.valueChanged.connect(self._resize)
+        self.cols.valueChanged.connect(self._resize)
+        top.addWidget(QLabel("Rows"))
+        top.addWidget(self.rows)
+        top.addWidget(QLabel("Columns"))
+        top.addWidget(self.cols)
+        top.addSpacing(12)
+        self.header = QCheckBox("First row is a header")
+        self.header.setChecked(True)
+        top.addWidget(self.header)
+        self.rtl = QCheckBox("Right to left (Arabic)")
+        top.addWidget(self.rtl)
+        top.addStretch()
+        lay.addLayout(top)
+        self.table = QTableWidget(4, 3)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        lay.addWidget(self.table, 1)
+        st = QHBoxLayout()
+        self.size = QSpinBox()
+        self.size.setRange(5, 40)
+        self.size.setValue(10)
+        self.size.setSuffix(" pt")
+        self.line = color_button("#333333")
+        self.head_bg = color_button("#E8D7D7")
+        self.width = QDoubleSpinBox()
+        self.width.setRange(0.2, 4)
+        self.width.setValue(0.8)
+        self.width.setSingleStep(0.2)
+        self.align = QComboBox()
+        self.align.addItem("Text: centre", "center")
+        self.align.addItem("Text: start", "start")
+        for lab, w in (("Text size", self.size), ("Lines", self.line), ("Line width", self.width),
+                       ("Header colour", self.head_bg)):
+            st.addWidget(QLabel(lab))
+            st.addWidget(w)
+        st.addWidget(self.align)
+        st.addStretch()
+        lay.addLayout(st)
+        lay.addWidget(QLabel("Tip: paste cells copied from Excel with Ctrl+V. After OK, drag a box on the page."))
+        lay.addWidget(_buttons(self, "Place on page"))
+        self.table.installEventFilter(self)
+
+    def _resize(self):
+        self.table.setRowCount(self.rows.value())
+        self.table.setColumnCount(self.cols.value())
+
+    def eventFilter(self, obj, e):
+        from PySide6.QtCore import QEvent
+        from PySide6.QtGui import QKeySequence
+        if obj is self.table and e.type() == QEvent.KeyPress and e.matches(QKeySequence.Paste):
+            self.paste()
+            return True
+        return super().eventFilter(obj, e)
+
+    def paste(self):
+        text = QApplication.clipboard().text()
+        if not text:
+            return
+        rows = [r.split("\t") for r in text.rstrip("\n").split("\n")]
+        r0 = max(0, self.table.currentRow())
+        c0 = max(0, self.table.currentColumn())
+        need_r = r0 + len(rows)
+        need_c = c0 + max(len(r) for r in rows)
+        if need_r > self.rows.value():
+            self.rows.setValue(min(60, need_r))
+        if need_c > self.cols.value():
+            self.cols.setValue(min(20, need_c))
+        for i, r in enumerate(rows):
+            for j, v in enumerate(r):
+                if r0 + i < self.table.rowCount() and c0 + j < self.table.columnCount():
+                    self.table.setItem(r0 + i, c0 + j, self._Item(v.strip()))
+
+    def spec(self):
+        cells = []
+        for i in range(self.table.rowCount()):
+            cells.append([(self.table.item(i, j).text() if self.table.item(i, j) else "")
+                          for j in range(self.table.columnCount())])
+        return dict(cells=cells, header=self.header.isChecked(), rtl=self.rtl.isChecked(), size=self.size.value(),
+                    line=self.line.color(), head_bg=self.head_bg.color(), width=self.width.value(),
+                    align=self.align.currentData())
