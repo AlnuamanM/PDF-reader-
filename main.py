@@ -23,7 +23,7 @@ from i18n import tr
 from util import APP_NAME, CREDITS, WHATS_NEW, Store, parse_pages
 from viewer import Viewer
 
-TOOLS = ["select", "hand", "note", "text", "pen", "pen_hl", "line", "arrow", "rect", "ellipse", "count", "print_area",
+TOOLS = ["select", "objects", "hand", "note", "text", "pen", "pen_hl", "line", "arrow", "rect", "ellipse", "count", "print_area",
          "len", "area", "calib"]
 
 
@@ -227,7 +227,7 @@ class MainWindow(QMainWindow):
         a("underline", "Underline", "underline", lambda: self.annotate("underline"))
         a("strike", "Strike", "strike", lambda: self.annotate("strikeout"))
         a("hlnote", "Highlight + note", "hlnote", self.highlight_note)
-        for n, t, i in (("select", "Select", "select"), ("hand", "Hand", "hand"), ("note", "Note", "note"),
+        for n, t, i in (("select", "Select", "select"), ("objects", "Select objects", "objects"), ("hand", "Hand", "hand"), ("note", "Note", "note"),
                         ("pen", "Pen", "pen"), ("pen_hl", "Highlighter", "pen_hl"), ("line", "Line", "line"),
                         ("arrow", "Arrow", "arrow"), ("rect", "Rectangle", "rect"), ("ellipse", "Ellipse", "ellipse"),
                         ("len", "Length", "measure"), ("area", "Area", "area"), ("calib", "Calibrate", "calibrate"),
@@ -309,7 +309,7 @@ class MainWindow(QMainWindow):
 
         t = r.add("Home")
         t.group("Undo", (A["undo"], A["redo"]))
-        t.group("Tools", A["t_select"], A["t_hand"], A["find"])
+        t.group("Tools", A["t_select"], A["t_objects"], A["t_hand"], A["find"])
         t.group("Edit", A["edit_text"], A["add_text"], A["highlight"], A["signature"])
         t.group("Zoom", (A["zoom_in"], A["zoom_out"]), (A["fit_width"], A["fit_page"]))
         t.group("Navigate", (A["first"], A["prev"]), self._page_spin_widget(), (A["next"], A["last"]))
@@ -317,6 +317,7 @@ class MainWindow(QMainWindow):
 
         t = r.add("Edit")
         t.group("Text", A["edit_text"], A["add_text"], (A["delete_text"], A["redact"], A["copy"]))
+        t.group("Objects", A["t_objects"])
         t.group("Insert", A["insert_image"], A["table"], A["signature"], (A["date_stamp"],))
         t.group("Stamp settings", self._stamp_widget())
         t.group("Translate", A["translate"])
@@ -479,6 +480,9 @@ class MainWindow(QMainWindow):
         v.requestAnnot.connect(self._ask_annot)
         v.requestContext.connect(self._context_menu)
         v.requestCalibrate.connect(self._calibrate)
+        v.requestObjectMenu.connect(self._object_menu)
+        v.requestImageSize.connect(self._image_size)
+        v.layersChanged.connect(lambda: self.layers.refresh())
         v.requestPrintArea.connect(lambda idx, clip: self.print_doc({'range': 'area'}, area=(idx, clip)))
         self.stack.addWidget(v)
         idx = self.tabs.addTab(Path(path).name)
@@ -655,7 +659,9 @@ class MainWindow(QMainWindow):
             self.A["t_select"].setChecked(True)
             return
         v.set_tool(name)
-        hints = {"note": "Click where the note should go.", "text": "Click where the text should start.",
+        hints = {"objects": "Click a line or image to select it. Drag a box: left→right = fully inside, "
+                            "right→left = touching. Shift adds. Delete removes. Drag an image to move it, its corners to resize.",
+                 "note": "Click where the note should go.", "text": "Click where the text should start.",
                  "table": "Drag a box on the page where the table should go.",
                  "count": "Click on each item to count it. Choose what you count in the ribbon. Esc to stop.",
                  "print_area": "Drag a rectangle around the part you want to print.",
@@ -985,7 +991,7 @@ class MainWindow(QMainWindow):
             if img.isNull():
                 QMessageBox.warning(self, APP_NAME, "Could not read this image.")
                 return
-            v.begin_place_image(dialogs.png_bytes(img), img.width() / img.height())
+            v.begin_place_image(dialogs.png_bytes(img), img.width() / img.height(), repeat=False)
 
     def stamp_library(self):
         v = self.need()
@@ -1045,6 +1051,60 @@ class MainWindow(QMainWindow):
             wd.blockSignals(True)
             wd.setValue(val)
             wd.blockSignals(False)
+
+    def _object_menu(self, idx, pt, gpos):
+        v = self.sender()
+        m = QMenu(self)
+        n = len(v.osel["items"]) if v.osel else 0
+        acts = {}
+        if n:
+            acts[m.addAction(tr("Delete selected") + f" ({n})")] = ("del",)
+            i = v._single_image(idx)
+            if i is not None:
+                acts[m.addAction(tr("Size and position…"))] = ("size", i)
+            lays = v.selected_layers()
+            if lays:
+                m.addSeparator()
+                for x, name in lays.items():
+                    acts[m.addAction(tr("Delete the whole layer") + f" “{name}”…")] = ("layer", x, name)
+                    acts[m.addAction(tr("Hide layer") + f" “{name}”")] = ("hide", x)
+        else:
+            m.addAction(tr("Nothing selected")).setEnabled(False)
+        m.addSeparator()
+        acts[m.addAction(tr("Back to text selection"))] = ("exit",)
+        pick = m.exec(gpos)
+        a = acts.get(pick)
+        if not a:
+            return
+        if a[0] == "del":
+            v.delete_selected_objects()
+        elif a[0] == "size":
+            self._image_size(idx, a[1], v)
+        elif a[0] == "layer":
+            self.delete_layer(a[1], a[2], v)
+        elif a[0] == "hide":
+            for l in v.layers():
+                if l.get("xref") == a[1] or l.get("text") == v.objects(idx).layers.get(a[1]):
+                    v.set_layer(l["number"], False)
+            self.layers.refresh()
+        elif a[0] == "exit":
+            v.set_tool(None)
+
+    def delete_layer(self, ocg, name, v=None):
+        v = v or self.cur()
+        if not v:
+            return
+        msg = tr("Delete everything on the layer") + f" “{name}” " + tr("on all pages? (You can undo this.)")
+        if QMessageBox.question(self, APP_NAME, msg) == QMessageBox.Yes:
+            v.delete_layer(ocg, name)
+            self.layers.refresh()
+
+    def _image_size(self, idx, i, v=None):
+        v = v if isinstance(v, Viewer) else (self.sender() if isinstance(self.sender(), Viewer) else self.cur())
+        r = v.image_view_rect(idx, i)
+        d = dialogs.ImageSizeDialog(self, r, v.page_sizes[idx])
+        if d.exec() == QDialog.Accepted:
+            v.set_image_rect(idx, i, d.rect())
 
     def set_language(self, code):
         if code == self.store.get("lang", "en"):

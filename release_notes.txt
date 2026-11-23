@@ -1,6 +1,5 @@
-- Arabic interface: View → Language → العربية
-- Text box: several lines, direction (right-to-left / left-to-right), alignment, Arabic digits ١٢٣
-- Round stamps: Signature / stamp → New round stamp
-- Images to PDF: File → Images to PDF (or drag photos onto the window), several images per page
-- Insert tables: Edit → Table (paste from Excel works)
-- Simpler ribbon with 7 tabs; double-click a tab to hide the buttons
+- Select objects tool (Home / Edit): click lines or images of a drawing, or drag a box (left-to-right = inside, right-to-left = touching, like AutoCAD)
+- Delete selected lines or images with the Delete key
+- Move an image by dragging it, resize it from its corners, or double-click it for exact size and position in mm
+- Delete a whole CAD layer: Layers panel → Delete layer, or right-click a selected line
+- Arabic interface (View → Language), multi-line text with direction and Arabic digits, round stamps, images to PDF, tables

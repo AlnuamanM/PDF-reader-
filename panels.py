@@ -158,6 +158,10 @@ class LayerPanel(Panel):
         self.note.setWordWrap(True)
         lay.addWidget(self.note)
         row = QHBoxLayout()
+        dl = QPushButton("Delete layer…")
+        dl.setToolTip("Remove everything drawn on the selected layer, on all pages")
+        dl.clicked.connect(self._delete)
+        lay.addWidget(dl)
         for text, on in (("Show all", True), ("Hide all", False)):
             b = QPushButton(text)
             b.clicked.connect(lambda *_, o=on: self._all(o))
@@ -177,6 +181,34 @@ class LayerPanel(Panel):
         self.list.blockSignals(False)
         self.note.setVisible(not layers)
         self.list.setVisible(bool(layers))
+
+    def _delete(self):
+        it = self.list.currentItem()
+        if not it or not self.v:
+            from PySide6.QtWidgets import QMessageBox
+            QMessageBox.information(self, APP_NAME, "Click a layer in the list first.")
+            return
+        num = it.data(Qt.UserRole)
+        conf = next((l for l in self.v.layers() if l["number"] == num), None)
+        ocg = self._ocg_xref(conf)
+        if not ocg:
+            from PySide6.QtWidgets import QMessageBox
+            QMessageBox.information(self, APP_NAME, "This layer cannot be deleted (it is a group heading).")
+            return
+        self.window().delete_layer(ocg, it.text(), self.v)
+
+    def _ocg_xref(self, conf):
+        if not conf:
+            return 0
+        if conf.get("xref"):
+            return conf["xref"]
+        try:
+            for x, v in self.v.doc.get_ocgs().items():
+                if v.get("name") == conf.get("text"):
+                    return x
+        except Exception:
+            pass
+        return 0
 
     def _changed(self, it):
         self.v.set_layer(it.data(Qt.UserRole), it.checkState() == Qt.Checked)

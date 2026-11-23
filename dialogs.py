@@ -1512,3 +1512,49 @@ class TableDialog(QDialog):
         return dict(cells=cells, header=self.header.isChecked(), rtl=self.rtl.isChecked(), size=self.size.value(),
                     line=self.line.color(), head_bg=self.head_bg.color(), width=self.width.value(),
                     align=self.align.currentData())
+
+
+# --------------------------------------------------------------------------
+# image size and position
+# --------------------------------------------------------------------------
+class ImageSizeDialog(QDialog):
+    """Exact size and position of an image, in millimetres from the top-left corner of the page."""
+    MM = 72 / 25.4
+
+    def __init__(self, parent, rect, page_size):
+        super().__init__(parent)
+        self.setWindowTitle("Size and position")
+        self.asp = rect.width / max(1e-6, rect.height)
+        form = QFormLayout(self)
+        self.fields = {}
+        pw, ph = page_size
+        for key, val, mx in (("x", rect.x0, pw), ("y", rect.y0, ph), ("w", rect.width, pw * 3), ("h", rect.height, ph * 3)):
+            sp = QDoubleSpinBox()
+            sp.setDecimals(1)
+            sp.setRange(-mx / self.MM, mx / self.MM * 2)
+            sp.setSuffix(" mm")
+            sp.setValue(val / self.MM)
+            self.fields[key] = sp
+        self.lock = QCheckBox("Keep proportions")
+        self.lock.setChecked(True)
+        self.fields["w"].valueChanged.connect(lambda v: self._linked("w", v))
+        self.fields["h"].valueChanged.connect(lambda v: self._linked("h", v))
+        form.addRow("From left", self.fields["x"])
+        form.addRow("From top", self.fields["y"])
+        form.addRow("Width", self.fields["w"])
+        form.addRow("Height", self.fields["h"])
+        form.addRow(self.lock)
+        form.addRow(_buttons(self, "Apply"))
+        self._busy = False
+
+    def _linked(self, key, v):
+        if self._busy or not self.lock.isChecked():
+            return
+        self._busy = True
+        other = "h" if key == "w" else "w"
+        self.fields[other].setValue(v / self.asp if key == "w" else v * self.asp)
+        self._busy = False
+
+    def rect(self):
+        f = {k: s.value() * self.MM for k, s in self.fields.items()}
+        return pymupdf.Rect(f["x"], f["y"], f["x"] + max(1, f["w"]), f["y"] + max(1, f["h"]))

@@ -71,7 +71,19 @@ AR = {
     "Drag along something with a known length (a dimension line, for example).": "اسحب على شيء طوله معروف (مثل خط بُعد).",
     "Make a PDF from photos or scans: order them, choose how many per page": "إنشاء PDF من صور: رتبها واختر عددها بالصفحة",
     "Insert a table: write it, then drag a box on the page": "إدراج جدول: اكتبه ثم اسحب مربعاً على الصفحة",
-    "Save PDF": "حفظ PDF", "Choose images": "اختر الصور", "Open PDF": "فتح PDF", "Shortcuts ": "الاختصارات", "Navigation": "التنقل", "Tools ": "الأدوات",
+    "Save PDF": "حفظ PDF",
+    "Select objects": "تحديد العناصر", "Objects": "العناصر", "Delete selected": "حذف المحدد",
+    "Size and position…": "الحجم والموقع…", "Delete the whole layer": "حذف الطبقة كاملة",
+    "Hide layer": "إخفاء الطبقة", "Nothing selected": "لا يوجد تحديد", "Back to text selection": "رجوع لتحديد النص",
+    "Delete everything on the layer": "حذف كل محتوى الطبقة", "on all pages? (You can undo this.)": "في كل الصفحات؟ (يمكن التراجع)",
+    "Delete layer…": "حذف الطبقة…", "Size and position": "الحجم والموقع", "From left": "من اليسار", "From top": "من الأعلى",
+    "Height": "الارتفاع", "Keep proportions": "الحفاظ على النسب", "Apply": "تطبيق",
+    "Click a layer in the list first.": "اختر طبقة من القائمة أولاً.",
+    "Remove everything drawn on the selected layer, on all pages": "حذف كل ما رُسم على الطبقة المحددة في كل الصفحات",
+    "Click a line or image to select it. Drag a box: left→right = fully inside, right→left = touching. Shift adds.":
+        "انقر خطاً أو صورة لتحديده. اسحب مربعاً: يسار←يمين = داخل بالكامل، يمين←يسار = ما يلمسه. Shift للإضافة.",
+    "Click a line or image to select it. Drag a box: left→right = fully inside, right→left = touching. Shift adds. Delete removes. Drag an image to move it, its corners to resize.":
+        "انقر خطاً أو صورة لتحديده. اسحب مربعاً للتحديد. Delete للحذف. اسحب الصورة لتحريكها وزواياها لتغيير حجمها.", "Choose images": "اختر الصور", "Open PDF": "فتح PDF", "Shortcuts ": "الاختصارات", "Navigation": "التنقل", "Tools ": "الأدوات",
     # home page
     "Recent files": "الملفات الأخيرة", "  Open PDF…  ": "  فتح PDF…  ", "Search": "بحث", "Folders…": "المجلدات…",
     "Also search inside the files (slower)": "البحث داخل الملفات أيضاً (أبطأ)",

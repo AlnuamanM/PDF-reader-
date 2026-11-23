@@ -14,17 +14,16 @@ UPDATE_REPO = "AlnuamanM/DA-PDF-Reader-releases"
 
 # Shown once after the program was updated to this version.
 WHATS_NEW = [
-    "Arabic interface: View → Language → العربية",
-    "Text box: several lines, direction (right-to-left / left-to-right), alignment, Arabic digits ١٢٣",
-    "Round stamps: Signature / stamp → New round stamp",
-    "Images to PDF: File → Images to PDF (or drag photos onto the window), several per page",
-    "Insert tables: Edit → Table",
-    "Simpler ribbon with 7 tabs. Double-click a tab to hide the buttons",
+    "Select objects tool (Home / Edit): click lines or images of a drawing, or drag a box like AutoCAD",
+    "Delete selected lines or images with the Delete key",
+    "Move an image by dragging it, resize it from its corners, or double-click it for exact size in mm",
+    "Delete a whole CAD layer: Layers panel → Delete layer, or right-click a selected line",
+    "Plus everything from 3.7: Arabic interface, multi-line text, round stamps, images to PDF, tables",
 ]
 
 # Shown in Help > About and on the home page. Edit these lines to change the credits.
 CREDITS = {
-    "version": "3.7",
+    "version": "3.8",
     "name_en": "Architect Al-Nu'man Munther",
     "name_ar": "المهندس المعماري النعمان منذر",
     "title_en": "Engineer &amp; Project Manager",

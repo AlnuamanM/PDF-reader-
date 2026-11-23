@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (QApplication, QInputDialog, QLineEdit, QScrollAre
 import engineering as eng
 from fontfiles import find_font_file, guess_family
 from inline import InlineEditor
+import vectors
 from brand import DARK, LIGHT
 from util import APP_NAME, convert_digits, is_rtl
 
@@ -128,6 +129,8 @@ class Viewer(QScrollArea):
     requestContext = Signal(int, QPointF, object)
     requestCalibrate = Signal(int, float)
     requestPrintArea = Signal(int, object)
+    requestObjectMenu = Signal(int, QPointF, object)
+    requestImageSize = Signal(int, int)
     layersChanged = Signal()
     stampChanged = Signal()
 
@@ -144,6 +147,10 @@ class Viewer(QScrollArea):
         self.pending_image = None       # QImage for the 'image' tool (signature / stamp / picture)
         self.stamp_angle = 0.0
         self.pending_table = None
+        self.objs_cache = {}
+        self.osel = None          # selected objects: {'page': idx, 'items': [(kind, i)]}
+        self.odrag = None
+        self.place_repeat = None
         self.ghost = None
         self.inline = None
         self.draft = None
@@ -279,6 +286,9 @@ class Viewer(QScrollArea):
         self.dlists.clear()
         if words:
             self.words_cache.clear()
+            self.objs_cache.clear()
+            self.osel = None
+            self.odrag = None
         for w in self.pages:
             w.update()
 
@@ -553,6 +563,8 @@ class Viewer(QScrollArea):
     def page_cursor(self):
         if self.tool == "hand":
             return Qt.OpenHandCursor
+        if self.tool == "objects":
+            return Qt.ArrowCursor
         if self.tool:
             return Qt.CrossCursor
         return Qt.IBeamCursor
@@ -611,6 +623,9 @@ class Viewer(QScrollArea):
         if t is None:
             self.sel_begin(idx, pt)
             return
+        if t == "objects":
+            self.obj_press(idx, pt, e)
+            return
         if t in DRAG_TOOLS:
             p = self._snapped(idx, pt, None, False)
             self.draft = {"kind": t, "page": idx, "pts": [p, p]}
@@ -636,6 +651,9 @@ class Viewer(QScrollArea):
         if t is None:
             if dragged:
                 self.sel_extend(idx, pt)
+            return
+        if t == "objects":
+            self.obj_move(idx, pt, e, dragged)
             return
         d = self.draft
         shift = bool(e.modifiers() & Qt.ShiftModifier)
@@ -670,6 +688,9 @@ class Viewer(QScrollArea):
         if t is None:
             if not dragged:
                 self.page_clicked(idx, pt)
+            return
+        if t == "objects":
+            self.obj_release(idx, pt, e, dragged)
             return
         if t in CLICK_TOOLS:
             self.set_tool(None)
@@ -715,6 +736,10 @@ class Viewer(QScrollArea):
             self.finish_poly()
         elif self.tool is None:
             self.select_word_at(idx, pt)
+        elif self.tool == "objects":
+            i = self._single_image(idx)
+            if i is not None:
+                self.requestImageSize.emit(idx, i)
 
     def word_at(self, idx, pt, tol=2.0):
         for n, w in enumerate(self.words(idx)):
@@ -740,6 +765,9 @@ class Viewer(QScrollArea):
             self.selectionChanged.emit()
 
     def keyPressEvent(self, e):
+        if self.tool == "objects" and e.key() in (Qt.Key_Delete, Qt.Key_Backspace) and self.osel:
+            self.delete_selected_objects()
+            return
         if e.matches(QKeySequence.Copy):
             self.copy_selection()
         elif e.key() in (Qt.Key_Return, Qt.Key_Enter) and self.draft and self.tool in POLY_TOOLS:
@@ -775,6 +803,12 @@ class Viewer(QScrollArea):
     def context_requested(self, idx, pt, gpos):
         if self.tool in POLY_TOOLS and self.draft:
             self.finish_poly()
+            return
+        if self.tool == "objects":
+            if not (self.osel and self.osel["page"] == idx):
+                self.obj_press(idx, pt, None)
+                self.odrag = None
+            self.requestObjectMenu.emit(idx, pt, gpos)
             return
         if self.tool:
             self.set_tool(None)
@@ -814,6 +848,8 @@ class Viewer(QScrollArea):
             p.setPen(QPen(QColor("#00A86B"), 1, Qt.DashLine))
             p.setBrush(Qt.NoBrush)
             p.drawRect(QRectF(rect.x0 * z, rect.y0 * z, rect.width * z, rect.height * z))
+        if self.tool == "objects":
+            self.paint_objects(idx, p)
         if self.snap_pt and self.snap_pt[0] == idx:
             x, y = self.snap_pt[1]
             p.setPen(QPen(QColor("#00A86B"), 2))
@@ -1221,7 +1257,11 @@ class Viewer(QScrollArea):
         self.mutate(fn, f"{'Highlighter' if highlighter else 'Pen'} (p.{idx + 1})")
 
     # -- pictures: signatures, stamps, images ---------------------------
-    def begin_place_image(self, png_bytes, aspect=None):
+    def begin_place_image(self, png_bytes, aspect=None, repeat=None):
+        self.place_repeat = repeat
+        self._begin_place_image(png_bytes)
+
+    def _begin_place_image(self, png_bytes):
         img = QImage.fromData(png_bytes)
         if img.isNull():
             return
@@ -1254,7 +1294,7 @@ class Viewer(QScrollArea):
         data = png_bytes(rot)
         rect_un = rect * self.doc[idx].derotation_matrix
         R = self.total_rotation(idx)
-        keep = bool(self.opts().get("stamp_repeat", True))
+        keep = bool(self.opts().get("stamp_repeat", True)) if self.place_repeat is None else self.place_repeat
         if keep:
             self.new_angle()
         else:
@@ -1264,6 +1304,9 @@ class Viewer(QScrollArea):
         def fn(doc):
             doc[idx].insert_image(rect_un, stream=data, rotate=R, keep_proportion=True, overlay=True)
         self.mutate(fn, f"Signature / stamp / image (p.{idx + 1})")
+        if not keep:     # select it, so it can be moved and resized right away
+            self.set_tool("objects")
+            self.select_image_at(idx, rect)
         for w in self.pages:
             w.update()
 
@@ -1735,6 +1778,247 @@ class Viewer(QScrollArea):
     # ------------------------------------------------------------------
     # count tool
     # ------------------------------------------------------------------
+    # ------------------------------------------------------------------
+    # objects: select lines / images in the drawing, move & resize images, delete, layers
+    # ------------------------------------------------------------------
+    def objects(self, idx):
+        o = self.objs_cache.get(idx)
+        if o is None:
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                o = vectors.PageObjects(self.doc, self.doc[idx])
+            finally:
+                QApplication.restoreOverrideCursor()
+            self.objs_cache[idx] = o
+            if o.truncated:
+                self.message.emit("This page has very many objects; only the first part can be selected.")
+        return o
+
+    def _to_view(self, idx, r):
+        return (pymupdf.Rect(r) * self.doc[idx].rotation_matrix).normalize()
+
+    def _to_page(self, idx, r):
+        return (pymupdf.Rect(r) * self.doc[idx].derotation_matrix).normalize()
+
+    @staticmethod
+    def _handles(vr):
+        return {"tl": vr.tl, "tr": vr.tr, "bl": vr.bl, "br": vr.br}
+
+    def _single_image(self, idx):
+        s = self.osel
+        if s and s["page"] == idx and len(s["items"]) == 1 and s["items"][0][0] == "image":
+            return s["items"][0][1]
+        return None
+
+    def obj_press(self, idx, pt, e):
+        self.setFocus()
+        o = self.objects(idx)
+        p = pymupdf.Point(pt.x(), pt.y())
+        tol_v = 7.0 / self.zoom
+        shift = bool(e is not None and e.modifiers() & Qt.ShiftModifier)
+        i = self._single_image(idx)
+        if i is not None and e is not None:
+            vr = self._to_view(idx, o.images[i]["rect"])
+            for k, h in self._handles(vr).items():
+                if abs(h.x - p.x) <= tol_v and abs(h.y - p.y) <= tol_v:
+                    self.odrag = {"mode": k, "page": idx, "i": i, "orig": vr, "rect": vr, "p0": p}
+                    return
+            if vr.contains(p):
+                self.odrag = {"mode": "move", "page": idx, "i": i, "orig": vr, "rect": vr, "p0": p}
+                return
+        hit = vectors.pick(o, p * self.doc[idx].derotation_matrix, 4.0 / self.zoom)
+        if hit:
+            items = list(self.osel["items"]) if (shift and self.osel and self.osel["page"] == idx) else []
+            if hit in items:
+                items.remove(hit)
+            else:
+                items.append(hit)
+            self.osel = {"page": idx, "items": items} if items else None
+            if hit[0] == "image" and len(items) == 1 and e is not None:
+                vr = self._to_view(idx, o.images[hit[1]]["rect"])
+                self.odrag = {"mode": "move", "page": idx, "i": hit[1], "orig": vr, "rect": vr, "p0": p}
+        else:
+            if not shift:
+                self.osel = None
+            if e is not None:
+                self.draft = {"kind": "objbox", "page": idx, "pts": [(p.x, p.y), (p.x, p.y)]}
+        self._obj_status()
+        for w in self.pages:
+            w.update()
+
+    def obj_move(self, idx, pt, e, dragged):
+        p = pymupdf.Point(pt.x(), pt.y())
+        d = self.odrag
+        if d and d["page"] == idx and dragged:
+            o = d["orig"]
+            if d["mode"] == "move":
+                dx, dy = p.x - d["p0"].x, p.y - d["p0"].y
+                d["rect"] = pymupdf.Rect(o.x0 + dx, o.y0 + dy, o.x1 + dx, o.y1 + dy)
+            else:
+                fixed = {"tl": o.br, "tr": o.bl, "bl": o.tr, "br": o.tl}[d["mode"]]
+                r = pymupdf.Rect(fixed, p).normalize()
+                if not (e.modifiers() & Qt.ShiftModifier):          # keep proportions (Shift = free)
+                    asp = o.width / max(1e-6, o.height)
+                    w = max(r.width, r.height * asp)
+                    h = w / asp
+                    x0 = fixed.x if p.x >= fixed.x else fixed.x - w
+                    y0 = fixed.y if p.y >= fixed.y else fixed.y - h
+                    r = pymupdf.Rect(x0, y0, x0 + w, y0 + h)
+                if r.width > 3 and r.height > 3:
+                    d["rect"] = r
+            self.message.emit(f"{d['rect'].width * eng.PT_MM:.1f} × {d['rect'].height * eng.PT_MM:.1f} mm")
+            self.pages[idx].update()
+        elif self.draft and self.draft.get("kind") == "objbox" and self.draft["page"] == idx:
+            self.draft["pts"][1] = (p.x, p.y)
+            self.pages[idx].update()
+
+    def obj_release(self, idx, pt, e, dragged):
+        d = self.odrag
+        self.odrag = None
+        if d and dragged and d["rect"] != d["orig"]:
+            self.set_image_rect(d["page"], d["i"], d["rect"])
+            return
+        dr = self.draft
+        if dr and dr.get("kind") == "objbox" and dr["page"] == idx:
+            self.draft = None
+            (x0, y0), (x1, y1) = dr["pts"]
+            if abs(x1 - x0) > 2 / self.zoom or abs(y1 - y0) > 2 / self.zoom:
+                crossing = x1 < x0                        # right-to-left = crossing, like AutoCAD
+                r = self._to_page(idx, pymupdf.Rect(x0, y0, x1, y1))
+                found = vectors.select_box(self.objects(idx), r, crossing)
+                keep = self.osel and self.osel["page"] == idx and e is not None and e.modifiers() & Qt.ShiftModifier
+                items = list(self.osel["items"]) if keep else []
+                for it in found:
+                    if it not in items:
+                        items.append(it)
+                self.osel = {"page": idx, "items": items} if items else None
+            self._obj_status()
+        for w in self.pages:
+            w.update()
+
+    def _obj_status(self):
+        s = self.osel
+        if not s or not s["items"]:
+            self.message.emit("Click a line or image to select it. Drag a box: left→right = fully inside, "
+                              "right→left = touching. Shift adds.")
+            return
+        o = self.objects(s["page"])
+        n_img = sum(1 for k, _ in s["items"] if k == "image")
+        n_line = len(s["items"]) - n_img
+        lays = sorted({o.layer_of(o.paths[i] if k == "path" else o.images[i]) or "–" for k, i in s["items"]})
+        parts = []
+        if n_line:
+            parts.append(f"{n_line} line(s)")
+        if n_img:
+            parts.append(f"{n_img} image(s)")
+        self.message.emit(f"Selected: {', '.join(parts)}   Layer: {', '.join(lays)}   – Delete key removes them")
+
+    def selected_layers(self):
+        s = self.osel
+        if not s:
+            return {}
+        o = self.objects(s["page"])
+        out = {}
+        for k, i in s["items"]:
+            ob = o.paths[i] if k == "path" else o.images[i]
+            if ob["layer"]:
+                out[ob["layer"]] = o.layer_of(ob)
+        return out
+
+    def paint_objects(self, idx, p):
+        z = self.zoom
+        s = self.osel
+        rm = self.doc[idx].rotation_matrix
+        if s and s["page"] == idx:
+            o = self.objects(idx)
+            pen = QPen(QColor(255, 120, 0, 210), 2.5)
+            pen.setCapStyle(Qt.RoundCap)
+            drawn = 0
+            for k, i in s["items"]:
+                if k == "path" and drawn < 20000:
+                    p.setPen(pen)
+                    p.setBrush(Qt.NoBrush)
+                    for a, b in o.paths[i]["segs"]:
+                        a2, b2 = a * rm, b * rm
+                        p.drawLine(QPointF(a2.x * z, a2.y * z), QPointF(b2.x * z, b2.y * z))
+                        drawn += 1
+                elif k == "image":
+                    vr = self._to_view(idx, o.images[i]["rect"])
+                    if self.odrag and self.odrag["i"] == i and self.odrag["page"] == idx:
+                        vr = self.odrag["rect"]
+                        p.fillRect(QRectF(vr.x0 * z, vr.y0 * z, vr.width * z, vr.height * z), QColor(26, 115, 232, 40))
+                    p.setPen(QPen(QColor("#1A73E8"), 1.5, Qt.DashLine))
+                    p.setBrush(Qt.NoBrush)
+                    p.drawRect(QRectF(vr.x0 * z, vr.y0 * z, vr.width * z, vr.height * z))
+                    if len(s["items"]) == 1:
+                        p.setPen(QPen(QColor("#1A73E8"), 1.5))
+                        p.setBrush(QColor("white"))
+                        for h in self._handles(vr).values():
+                            p.drawRect(QRectF(h.x * z - 5, h.y * z - 5, 10, 10))
+                        p.setBrush(Qt.NoBrush)
+        d = self.draft
+        if d and d.get("kind") == "objbox" and d["page"] == idx:
+            (x0, y0), (x1, y1) = d["pts"]
+            crossing = x1 < x0
+            col = QColor(0, 160, 80) if crossing else QColor(26, 115, 232)
+            p.setPen(QPen(col, 1.2, Qt.DashLine if crossing else Qt.SolidLine))
+            c = QColor(col)
+            c.setAlpha(35)
+            p.setBrush(c)
+            p.drawRect(QRectF(QPointF(x0 * z, y0 * z), QPointF(x1 * z, y1 * z)).normalized())
+            p.setBrush(Qt.NoBrush)
+
+    def select_image_at(self, idx, view_rect):
+        o = self.objects(idx)
+        best = None
+        for i, im in enumerate(o.images):
+            vr = self._to_view(idx, im["rect"])
+            d = abs(vr.x0 - view_rect.x0) + abs(vr.y0 - view_rect.y0) + abs(vr.x1 - view_rect.x1) + abs(vr.y1 - view_rect.y1)
+            if best is None or d < best[0]:
+                best = (d, i)
+        if best and best[0] < 8:
+            self.osel = {"page": idx, "items": [("image", best[1])]}
+            self._obj_status()
+            for w in self.pages:
+                w.update()
+
+    def set_image_rect(self, idx, i, view_rect):
+        o = self.objects(idx)
+        new_page = self._to_page(idx, view_rect)
+
+        def fn(doc):
+            vectors.move_image(doc, o, i, new_page)
+        self.mutate(fn, f"Move / resize image (p.{idx + 1})")
+        if self.tool != "objects":
+            self.set_tool("objects")
+        self.select_image_at(idx, view_rect)
+
+    def image_view_rect(self, idx, i):
+        return self._to_view(idx, self.objects(idx).images[i]["rect"])
+
+    def delete_selected_objects(self):
+        s = self.osel
+        if not s:
+            return
+        idx, items = s["page"], list(s["items"])
+        o = self.objects(idx)
+
+        def fn(doc):
+            vectors.delete_objects(doc, o, items)
+        self.mutate(fn, f"Delete {len(items)} object(s) (p.{idx + 1})")
+        self.osel = None
+        self._obj_status()
+
+    def delete_layer(self, ocg, name=""):
+        """Delete everything on a layer, on all pages, and the layer itself."""
+        objs = [self.objects(i) for i in range(len(self.doc))]
+
+        def fn(doc):
+            vectors.delete_layer(doc, objs, ocg)
+        self.mutate(fn, f"Delete layer {name}".strip())
+        self._restore(self.snapshot_bytes(), self._anchor())     # reload, so the layer list is read again
+        self.layersChanged.emit()
+
     def begin_table(self, spec):
         self.pending_table = spec
         self.set_tool("table")
