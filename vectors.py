@@ -164,13 +164,13 @@ class PageObjects:
 
     def __init__(self, doc, page, max_items=400000):
         self.doc = doc
-        self.paths, self.images, self.texts, self.forms = [], [], [], []
+        self.paths, self.images, self.texts, self.forms, self.tables = [], [], [], [], []
         self.truncated = False
         self.layers = layer_names(doc)
         self.tm = page.transformation_matrix
         self.max_items = max_items
         res = _Res(doc, page.xref, page)
-        state = {"ctm": pymupdf.Matrix(1, 0, 0, 1, 0, 0), "stack": [], "mc": []}
+        state = {"ctm": pymupdf.Matrix(1, 0, 0, 1, 0, 0), "stack": [], "mc": [], "owner": []}
         for xref in page.get_contents():
             try:
                 data = doc.xref_stream(xref) or b""
@@ -203,9 +203,16 @@ class PageObjects:
             nums = [v for k, v, _, _ in ops if k == "num"]
             if op == b"q":
                 st["stack"].append(st["ctm"])
+                st.setdefault("gstack", []).append(st.get("gs"))
             elif op == b"Q":
                 if st["stack"]:
                     st["ctm"] = st["stack"].pop()
+                if st.get("gstack"):
+                    st["gs"] = st["gstack"].pop()
+            elif op == b"gs":
+                names = [v for k, v, _, _ in ops if k == "name"]
+                if names and names[-1].startswith(b"DAgs"):
+                    st["gs"] = names[-1].decode("latin-1")
             elif op == b"cm" and len(nums) >= 6:
                 st["ctm"] = pymupdf.Matrix(*nums[-6:]) * st["ctm"]
             elif op in PATH_OPS:
@@ -247,7 +254,8 @@ class PageObjects:
                         r |= p
                     self.paths.append({"stream": sxref, "op": (a, b), "start": start, "rect": r,
                                        "segs": segs if len(segs) < 4000 else segs[:4000],
-                                       "layer": self._layer(st["mc"]), "fill": op not in (b"S", b"s")})
+                                       "layer": self._layer(st["mc"]), "fill": op not in (b"S", b"s"),
+                                       "owner": st["owner"][-1] if st["owner"] else None})
                 elif len(self.paths) >= self.max_items:
                     self.truncated = True
                 path_pts, segs, cur = [], [], None
@@ -283,7 +291,8 @@ class PageObjects:
                         r = pymupdf.Rect(0, 0, 1, 1) * (st["ctm"] * self.tm)
                         self.images.append({"stream": sxref, "span": (o0, b), "name": nm, "xref": x,
                                             "ctm": pymupdf.Matrix(st["ctm"]), "rect": r,
-                                            "layer": self._layer(st["mc"])})
+                                            "layer": self._layer(st["mc"]), "top": depth == 0, "gs": st.get("gs"),
+                                            "owner": st["owner"][-1] if st["owner"] else None})
                     elif sub == "/Form" and x and depth < 12:
                         oc = 0
                         try:
@@ -291,13 +300,31 @@ class PageObjects:
                             oc = _ref(v) if t == "xref" else 0
                         except Exception:
                             pass
-                        self.forms.append({"stream": sxref, "span": (o0, b), "xref": x, "layer": oc})
                         try:
                             t, v = self.doc.xref_get_key(x, "Matrix")
                             fm = pymupdf.Matrix(*[float(s) for s in v.strip("[]").split()]) if t == "array" \
                                 else pymupdf.Matrix(1, 0, 0, 1, 0, 0)
                         except Exception:
                             fm = pymupdf.Matrix(1, 0, 0, 1, 0, 0)
+                        try:
+                            t, v = self.doc.xref_get_key(x, "BBox")
+                            bb = pymupdf.Rect(*[float(s) for s in v.strip("[]").split()]) if t == "array" else None
+                        except Exception:
+                            bb = None
+                        spec = None
+                        try:
+                            t, v = self.doc.xref_get_key(x, "DATable")
+                            spec = v if t == "string" else None
+                        except Exception:
+                            pass
+                        rect = (bb * (fm * st["ctm"] * self.tm)).normalize() if bb else None
+                        rec = {"stream": sxref, "span": (o0, b), "xref": x, "layer": oc, "name": nm,
+                               "ctm": pymupdf.Matrix(st["ctm"]), "rect": rect, "table": spec, "top": depth == 0,
+                               "gs": st.get("gs")}
+                        self.forms.append(rec)
+                        if spec:
+                            self.tables.append(rec)
+                            st["owner"].append(("table", len(self.tables) - 1))
                         saved = st["ctm"]
                         st["stack"].append(saved)
                         st["ctm"] = fm * saved
@@ -307,6 +334,8 @@ class PageObjects:
                         except Exception:
                             pass
                         st["mc"].pop()
+                        if spec:
+                            st["owner"].pop()
                         st["ctm"] = st["stack"].pop() if st["stack"] else saved
             ops = []
 
@@ -340,8 +369,14 @@ def _seg_hits_rect(a, b, r):
 
 def pick(objs, p, tol):
     """Nearest object at point p (page space): ('image'|'path', index) or None. Lines win over big fills."""
+    for i in range(len(objs.tables) - 1, -1, -1):      # a click inside a table selects the table
+        r = objs.tables[i]["rect"]
+        if r and r.contains(p):
+            return ("table", i)
     best, bd = None, tol
     for i, ob in enumerate(objs.paths):
+        if ob.get("owner"):
+            continue
         r = ob["rect"]
         if not (r.x0 - tol <= p.x <= r.x1 + tol and r.y0 - tol <= p.y <= r.y1 + tol):
             continue
@@ -361,6 +396,8 @@ def select_box(objs, r, crossing):
     """Objects inside the box (window) or touching it (crossing), like AutoCAD."""
     out = []
     for i, ob in enumerate(objs.paths):
+        if ob.get("owner"):
+            continue
         pr = ob["rect"]
         if crossing:
             if not pr.intersects(r) and not r.contains(pr):
@@ -372,7 +409,14 @@ def select_box(objs, r, crossing):
     for i, im in enumerate(objs.images):
         if (crossing and im["rect"].intersects(r)) or r.contains(im["rect"]):
             out.append(("image", i))
+    for i, tb in enumerate(objs.tables):
+        if tb["rect"] and ((crossing and tb["rect"].intersects(r)) or r.contains(tb["rect"])):
+            out.append(("table", i))
     return out
+
+
+def record(objs, kind, i):
+    return {"path": objs.paths, "image": objs.images, "table": objs.tables}[kind][i]
 
 
 # --------------------------------------------------------------------------
@@ -400,27 +444,82 @@ def delete_objects(doc, objs, items):
         if kind == "path":
             p = objs.paths[i]
             edits.append((p["stream"], p["op"][0], p["op"][1], b"n"))
-        elif kind == "image":
-            im = objs.images[i]
+        elif kind in ("image", "table"):
+            im = record(objs, kind, i)
             edits.append((im["stream"], im["span"][0], im["span"][1], b""))
     _apply(doc, edits)
 
 
-def move_image(doc, objs, i, new_rect_page):
-    """Place image i into a new rectangle (page space)."""
-    im = objs.images[i]
-    old = im["rect"]
-    sx = new_rect_page.width / max(1e-6, old.width)
-    sy = new_rect_page.height / max(1e-6, old.height)
-    d_page = pymupdf.Matrix(1, 0, 0, 1, -old.x0, -old.y0) * pymupdf.Matrix(sx, 0, 0, sy, 0, 0) * \
-        pymupdf.Matrix(1, 0, 0, 1, new_rect_page.x0, new_rect_page.y0)
+def transform_object(doc, objs, kind, i, d_page, gs=None):
+    """Apply a change given as a page-space matrix (move, scale, rotate) to an image or table.
+    gs: optional name of an ExtGState (opacity) to use while drawing it."""
+    im = record(objs, kind, i)
     tm = objs.tm
-    D = tm * d_page * ~tm                       # the same change, in PDF user space
+    D = tm * d_page * ~tm
     C = im["ctm"]
     M = C * D * ~C
     cm = " ".join(f"{v:.6g}" for v in (M.a, M.b, M.c, M.d, M.e, M.f)).encode()
-    rep = b"q " + cm + b" cm /" + im["name"].encode("latin-1") + b" Do Q"
+    g = (b"/" + gs.encode() + b" gs ") if gs else b""
+    rep = b"q " + g + cm + b" cm /" + im["name"].encode("latin-1") + b" Do Q"
     _apply(doc, [(im["stream"], im["span"][0], im["span"][1], rep)])
+
+
+def rect_change(old, new):
+    """Page-space matrix that maps rectangle old onto rectangle new."""
+    sx = new.width / max(1e-6, old.width)
+    sy = new.height / max(1e-6, old.height)
+    return pymupdf.Matrix(1, 0, 0, 1, -old.x0, -old.y0) * pymupdf.Matrix(sx, 0, 0, sy, 0, 0) * \
+        pymupdf.Matrix(1, 0, 0, 1, new.x0, new.y0)
+
+
+def set_opacity(doc, page, objs, kind, i, alpha):
+    """Draw an image / table half transparent etc. Only for objects drawn directly by the page."""
+    im = record(objs, kind, i)
+    name = f"DAgs{int(round(alpha * 100))}"
+    owner = page.xref if im.get("top") else im["stream"]
+    gsdict = f"<</Type/ExtGState/ca {alpha:.2f}/CA {alpha:.2f}>>"
+    try:
+        target, key = owner, "Resources"
+        t, v = doc.xref_get_key(target, key)
+        if t == "xref":                         # resources kept in their own object
+            target, key = _ref(v), ""
+        path = (key + "/" if key else "") + "ExtGState"
+        t, v = doc.xref_get_key(target, path)
+        if t == "xref":
+            doc.xref_set_key(_ref(v), name, gsdict)
+        elif t == "null" or not t:
+            doc.xref_set_key(target, path, f"<</{name} {gsdict}>>")
+        else:
+            doc.xref_set_key(target, f"{path}/{name}", gsdict)
+    except Exception:
+        return False
+    transform_object(doc, objs, kind, i, pymupdf.Matrix(1, 0, 0, 1, 0, 0), gs=name)
+    return True
+
+
+def bring_to_front(doc, page, objs, kind, i):
+    """Move an image / table to the top (drawn last)."""
+    im = record(objs, kind, i)
+    if not im.get("top"):
+        return False
+    C = im["ctm"]
+    cm = " ".join(f"{v:.6g}" for v in (C.a, C.b, C.c, C.d, C.e, C.f)).encode()
+    g = (b"/" + im["gs"].encode() + b" gs ") if im.get("gs") else b""
+    data = b"q " + g + cm + b" cm /" + im["name"].encode("latin-1") + b" Do Q"
+    _apply(doc, [(im["stream"], im["span"][0], im["span"][1], b"")])
+    page.wrap_contents()
+    x = doc.get_new_xref()
+    doc.update_object(x, "<<>>")
+    doc.update_stream(x, data)
+    t, v = doc.xref_get_key(page.xref, "Contents")
+    refs = re.findall(r"\d+ 0 R", v) if t in ("array", "xref") else []
+    doc.xref_set_key(page.xref, "Contents", "[" + " ".join(refs + [f"{x} 0 R"]) + "]")
+    return True
+
+
+def move_image(doc, objs, i, new_rect_page, kind="image"):
+    """Place image (or table) i into a new rectangle (page space)."""
+    transform_object(doc, objs, kind, i, rect_change(record(objs, kind, i)["rect"], new_rect_page))
 
 
 def delete_layer(doc, page_objs_list, ocg):

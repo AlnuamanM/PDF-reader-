@@ -1,6 +1,7 @@
 """The document view: tiled rendering (fast for huge drawings), text selection, drawing tools,
 measurements, markup/editing operations and the undo history."""
 import html
+import json
 import math
 import os
 import random
@@ -31,6 +32,63 @@ MAX_UNDO = 40
 MAX_UNDO_BYTES = 400 * 1024 * 1024
 MEASURE_TAG = "DA-M"
 LABEL_TAG = "DA-ML"
+
+COUNT_SHAPES = ["circle", "square", "triangle", "diamond", "star", "hexagon", "cross", "check"]
+SYMBOL_CHAR = {"circle": "●", "square": "■", "triangle": "▲", "diamond": "◆", "star": "★", "hexagon": "⬢",
+               "cross": "✕", "check": "✓"}
+_DEFAULT_COUNT = {"door": ("square", (0.10, 0.45, 0.85)), "window": ("diamond", (0.0, 0.6, 0.75)),
+                  "column": ("hexagon", (0.35, 0.35, 0.35)), "light": ("star", (0.95, 0.65, 0.0)),
+                  "socket": ("triangle", (0.85, 0.2, 0.2)), "sprinkler": ("circle", (0.1, 0.55, 0.95)),
+                  "ac unit": ("cross", (0.0, 0.55, 0.3))}
+_PALETTE = [(0.8, 0.07, 0.1), (0.1, 0.45, 0.85), (0.0, 0.6, 0.3), (0.95, 0.55, 0.0), (0.5, 0.25, 0.7), (0.0, 0.6, 0.65)]
+
+
+def default_count_style(group):
+    g = (group or "").strip().lower()
+    if g in _DEFAULT_COUNT:
+        shape, col = _DEFAULT_COUNT[g]
+    else:
+        h = sum(map(ord, g))
+        shape, col = COUNT_SHAPES[h % 6], _PALETTE[h % len(_PALETTE)]
+    return {"shape": shape, "color": col}
+
+
+def symbol_points(shape, cx, cy, r):
+    """Outline(s) of a count symbol around cx, cy (list of point lists)."""
+    if shape == "triangle":
+        return [[(cx, cy - r), (cx + r * 0.95, cy + r * 0.75), (cx - r * 0.95, cy + r * 0.75)]]
+    if shape == "diamond":
+        return [[(cx, cy - r), (cx + r, cy), (cx, cy + r), (cx - r, cy)]]
+    if shape == "hexagon":
+        return [[(cx + r * math.cos(math.radians(30 + 60 * k)), cy + r * math.sin(math.radians(30 + 60 * k)))
+                 for k in range(6)]]
+    if shape == "star":
+        out = []
+        for k in range(10):
+            rr = r if k % 2 == 0 else r * 0.45
+            a = math.radians(-90 + 36 * k)
+            out.append((cx + rr * math.cos(a), cy + rr * math.sin(a)))
+        return [out]
+    if shape == "cross":
+        return [[(cx - r, cy - r), (cx + r, cy + r)], [(cx - r, cy + r), (cx + r, cy - r)]]
+    if shape == "check":
+        return [[(cx - r, cy), (cx - r * 0.3, cy + r * 0.8), (cx + r, cy - r)]]
+    return [[(cx - r, cy - r), (cx + r, cy - r), (cx + r, cy + r), (cx - r, cy + r)]]
+
+
+LINE_TYPES = {"solid": None, "dashed": (4, 2), "dotted": (1, 1.5), "dashdot": (5, 2, 1, 2)}
+CLOSED_ENDS = {pymupdf.PDF_ANNOT_LE_CLOSED_ARROW, pymupdf.PDF_ANNOT_LE_CIRCLE, pymupdf.PDF_ANNOT_LE_SQUARE,
+               pymupdf.PDF_ANNOT_LE_DIAMOND}
+
+
+def dash_array(kind, width):
+    """Dash pattern for a line type, scaled to the line width (None = solid)."""
+    pat = LINE_TYPES.get(kind or "solid")
+    if not pat:
+        return None
+    k = max(1.0, float(width))
+    return [max(1, int(round(v * k))) for v in pat]
+
 
 DRAG_TOOLS = {"rect", "ellipse", "line", "arrow", "calib", "print_area", "table"}
 POLY_TOOLS = {"len", "area"}
@@ -131,6 +189,7 @@ class Viewer(QScrollArea):
     requestPrintArea = Signal(int, object)
     requestObjectMenu = Signal(int, QPointF, object)
     requestImageSize = Signal(int, int)
+    requestTableEdit = Signal(int, int)
     layersChanged = Signal()
     stampChanged = Signal()
 
@@ -166,6 +225,8 @@ class Viewer(QScrollArea):
         self.hits = []
         self.hit_pos = -1
         self.sel = None
+        self.sel_set = None
+        self._sel_box = None
         self._anchor_word = None
         self.undo, self.redo = [], []
         self.undo_bytes = 0
@@ -621,10 +682,13 @@ class Viewer(QScrollArea):
             self.close_inline(True)
         t = self.tool
         if t is None:
-            self.sel_begin(idx, pt)
+            self.sel_begin(idx, pt, e)
             return
         if t == "objects":
             self.obj_press(idx, pt, e)
+            return
+        if t == "image" and getattr(self, "place_kind", "stamp") == "picture":
+            self.draft = {"kind": "imgbox", "page": idx, "pts": [(pt.x(), pt.y()), (pt.x(), pt.y())]}
             return
         if t in DRAG_TOOLS:
             p = self._snapped(idx, pt, None, False)
@@ -651,6 +715,9 @@ class Viewer(QScrollArea):
         if t is None:
             if dragged:
                 self.sel_extend(idx, pt)
+            elif not (e.buttons() & Qt.LeftButton):
+                on_text = self.word_at(idx, pt, tol=2.0) is not None
+                self.pages[idx].setCursor(Qt.IBeamCursor if on_text else Qt.ArrowCursor)
             return
         if t == "objects":
             self.obj_move(idx, pt, e, dragged)
@@ -658,7 +725,11 @@ class Viewer(QScrollArea):
         d = self.draft
         shift = bool(e.modifiers() & Qt.ShiftModifier)
         if t == "image":
-            self.ghost = (idx, pt.x(), pt.y())
+            if self.draft and self.draft.get("kind") == "imgbox" and self.draft["page"] == idx:
+                self.draft["pts"][1] = (pt.x(), pt.y())
+                self.ghost = None
+            else:
+                self.ghost = (idx, pt.x(), pt.y())
             for w in self.pages:
                 w.update()
             return
@@ -686,7 +757,8 @@ class Viewer(QScrollArea):
         t = self.tool
         d = self.draft
         if t is None:
-            if not dragged:
+            self.sel_finish(idx)
+            if not dragged and not getattr(self, "_no_drag", False) and not (e.modifiers() & Qt.ShiftModifier):
                 self.page_clicked(idx, pt)
             return
         if t == "objects":
@@ -700,6 +772,17 @@ class Viewer(QScrollArea):
                 self.begin_inline_add(idx, pt)
             return
         if t == "image":
+            d = self.draft
+            if d and d.get("kind") == "imgbox" and d["page"] == idx and eng.dist(d["pts"][0], d["pts"][1]) > 6 / self.zoom:
+                self.draft = None
+                (x0, y0), (x1, y1) = d["pts"]
+                r = pymupdf.Rect(x0, y0, x1, y1).normalize()
+                img = self.pending_image
+                asp = img.width() / max(1, img.height())
+                w = min(r.width, r.height * asp)                 # fit into the box, keep proportions
+                self.commit_image(idx, ((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2), None, width_pt=w)
+                return
+            self.draft = None
             self.commit_image(idx, (pt.x(), pt.y()), None)
             return
         if t == "count":
@@ -736,10 +819,13 @@ class Viewer(QScrollArea):
             self.finish_poly()
         elif self.tool is None:
             self.select_word_at(idx, pt)
+            self._dbl_time, self._dbl_page = time.time(), idx
         elif self.tool == "objects":
-            i = self._single_image(idx)
-            if i is not None:
-                self.requestImageSize.emit(idx, i)
+            one = self._single(idx)
+            if one and one[0] == "table":
+                self.requestTableEdit.emit(idx, one[1])
+            elif one and one[0] == "image":
+                self.requestImageSize.emit(idx, one[1])
 
     def word_at(self, idx, pt, tol=2.0):
         for n, w in enumerate(self.words(idx)):
@@ -752,6 +838,7 @@ class Viewer(QScrollArea):
         if n is None:
             return False
         self.sel = (idx, n, n)
+        self.sel_set = None
         self._anchor_word = (idx, n)
         self.pages[idx].update()
         self.selectionChanged.emit()
@@ -760,6 +847,7 @@ class Viewer(QScrollArea):
     def select_all_page(self, idx):
         ws = self.words(idx)
         if ws:
+            self.sel_set = None
             self.sel = (idx, 0, len(ws) - 1)
             self.pages[idx].update()
             self.selectionChanged.emit()
@@ -767,6 +855,9 @@ class Viewer(QScrollArea):
     def keyPressEvent(self, e):
         if self.tool == "objects" and e.key() in (Qt.Key_Delete, Qt.Key_Backspace) and self.osel:
             self.delete_selected_objects()
+            return
+        if e.matches(QKeySequence.SelectAll) and self.tool is None and self.pages:
+            self.select_all_page(self.current_page())
             return
         if e.matches(QKeySequence.Copy):
             self.copy_selection()
@@ -834,6 +925,12 @@ class Viewer(QScrollArea):
         for rect, current in self.hits_on(idx):
             col = QColor(255, 140, 0, 130) if current else QColor(255, 230, 0, 110)
             p.fillRect(QRectF(rect.x0 * z, rect.y0 * z, rect.width * z, rect.height * z), col)
+        if getattr(self, "_sel_box", None) and self._sel_box[0] == idx:
+            _, x0, y0, x1, y1 = self._sel_box
+            p.setPen(QPen(QColor(51, 144, 255), 1, Qt.DashLine))
+            p.setBrush(QColor(51, 144, 255, 25))
+            p.drawRect(QRectF(QPointF(x0 * z, y0 * z), QPointF(x1 * z, y1 * z)).normalized())
+            p.setBrush(Qt.NoBrush)
         for w in self.selected_words(idx):
             p.fillRect(QRectF(w[0] * z, w[1] * z, (w[2] - w[0]) * z, (w[3] - w[1]) * z), QColor(*theme["select"]))
         p.setRenderHint(QPainter.Antialiasing)
@@ -861,10 +958,17 @@ class Viewer(QScrollArea):
         col = self._qcolor()
         w = max(1.0, self.opts()["width"] * z)
         pen = QPen(col, w)
+        pen.setStyle({"dashed": Qt.DashLine, "dotted": Qt.DotLine, "dashdot": Qt.DashDotLine}.get(
+            self.opts().get("dash", "solid"), Qt.SolidLine))
         pen.setCapStyle(Qt.RoundCap)
         pen.setJoinStyle(Qt.RoundJoin)
         p.setBrush(Qt.NoBrush)
         S = lambda q: QPointF(q[0] * z, q[1] * z)
+        if kind == "imgbox":
+            p.setPen(QPen(QColor("#00A86B"), 1.5, Qt.DashLine))
+            p.setBrush(QColor(0, 168, 107, 30))
+            p.drawRect(QRectF(S(pts[0]), S(pts[1])).normalized())
+            return
         if kind == "table" and self.pending_table:
             r = QRectF(S(pts[0]), S(pts[1])).normalized()
             rows, cols = len(self.pending_table["cells"]), len(self.pending_table["cells"][0])
@@ -974,24 +1078,77 @@ class Viewer(QScrollArea):
     def clear_selection(self):
         old = self.sel
         self.sel = None
+        self.sel_set = None
+        self._sel_box = None
         self._anchor_word = None
         if old and old[0] < len(self.pages):
             self.pages[old[0]].update()
         self.selectionChanged.emit()
 
-    def sel_begin(self, idx, pt):
+    def sel_begin(self, idx, pt, e=None):
+        """Press with the Select tool. On text: select text in reading order. Shift: extend.
+        Away from text: drag a box to select the words inside it. Triple-click: the whole line."""
         self.setFocus()
+        now = time.time()
+        if e is not None and (e.modifiers() & Qt.ShiftModifier) and self._anchor_word and self._anchor_word[0] == idx:
+            self.sel_extend(idx, pt)
+            return
+        if now - getattr(self, "_dbl_time", 0) < 0.45 and getattr(self, "_dbl_page", -1) == idx:
+            self.select_line_at(idx, pt)
+            self._dbl_time = 0
+            self._no_drag = True
+            return
+        self._no_drag = False
         self.clear_selection()
-        n = self._nearest(idx, pt)
-        self._anchor_word = None if n is None else (idx, n)
+        near = self.word_at(idx, pt, tol=6.0)
+        if near is not None:
+            self._anchor_word = (idx, near)
+        else:
+            self._anchor_word = None
+            self._sel_box = (idx, pt.x(), pt.y(), pt.x(), pt.y())
 
     def sel_extend(self, idx, pt):
+        if getattr(self, "_no_drag", False):
+            return
+        if self._sel_box and self._sel_box[0] == idx:
+            _, x0, y0, _, _ = self._sel_box
+            self._sel_box = (idx, x0, y0, pt.x(), pt.y())
+            r = pymupdf.Rect(x0, y0, pt.x(), pt.y()).normalize()
+            hits = [n for n, w in enumerate(self.words(idx)) if pymupdf.Rect(w[:4]).intersects(r)]
+            if hits:
+                self.sel = (idx, min(hits), max(hits))
+                self.sel_set = set(hits)
+            else:
+                self.sel, self.sel_set = None, None
+            self.pages[idx].update()
+            self.selectionChanged.emit()
+            return
         if self._anchor_word and self._anchor_word[0] == idx:
             n = self._nearest(idx, pt)
             if n is not None:
                 self.sel = (idx, self._anchor_word[1], n)
+                self.sel_set = None
                 self.pages[idx].update()
                 self.selectionChanged.emit()
+
+    def sel_finish(self, idx):
+        if self._sel_box:
+            self._sel_box = None
+            self.pages[idx].update()
+
+    def select_line_at(self, idx, pt):
+        n = self.word_at(idx, pt, tol=4.0)
+        if n is None:
+            return False
+        ws = self.words(idx)
+        key = (ws[n][5], ws[n][6])
+        hits = [k for k, w in enumerate(ws) if (w[5], w[6]) == key]
+        self.sel = (idx, min(hits), max(hits))
+        self.sel_set = set(hits)
+        self._anchor_word = (idx, min(hits))
+        self.pages[idx].update()
+        self.selectionChanged.emit()
+        return True
 
     def has_selection(self):
         return bool(self.sel and self.selected_words(self.sel[0]))
@@ -999,7 +1156,10 @@ class Viewer(QScrollArea):
     def selected_words(self, idx):
         if not self.sel or self.sel[0] != idx or idx >= len(self.pages):
             return []
-        lo, hi = sorted(self.sel[1:])
+        if getattr(self, "sel_set", None):
+            ws = self.words(idx)
+            return [ws[k] for k in sorted(self.sel_set) if k < len(ws)]
+        lo, hi = sorted(self.sel[1:3])
         return self.words(idx)[lo:hi + 1]
 
     def selected_text(self):
@@ -1225,18 +1385,27 @@ class Viewer(QScrollArea):
         up = self._unrot(idx, [p0, p1])
         names = {"rect": "Rectangle", "ellipse": "Ellipse", "line": "Line", "arrow": "Arrow"}
 
+        dash = dash_array(o.get("dash", "solid"), width)
+        fill = tuple(o["fill"]) if o.get("fill_on") and o.get("fill") else None
+        opacity = float(o.get("opacity", 1.0))
+        start, end = int(o.get("start", 0)), int(o.get("end", 0))
+        if kind == "arrow" and not end and not start:
+            end = pymupdf.PDF_ANNOT_LE_OPEN_ARROW
+
         def fn(doc):
             pg = doc[idx]
             if kind in ("rect", "ellipse"):
                 r = pymupdf.Rect(up[0], up[1]).normalize()
                 a = pg.add_rect_annot(r) if kind == "rect" else pg.add_circle_annot(r)
-                a.set_colors(stroke=col)
+                a.set_colors(stroke=col, fill=fill)
             else:
                 a = pg.add_line_annot(up[0], up[1])
-                a.set_colors(stroke=col)
-                if kind == "arrow":
-                    a.set_line_ends(pymupdf.PDF_ANNOT_LE_NONE, pymupdf.PDF_ANNOT_LE_OPEN_ARROW)
-            a.set_border(width=width)
+                a.set_colors(stroke=col, fill=col if end in CLOSED_ENDS or start in CLOSED_ENDS else None)
+                if start or end:
+                    a.set_line_ends(start, end)
+            a.set_border(width=width, dashes=dash)
+            if opacity < 1:
+                a.set_opacity(opacity)
             a.set_info(title=APP_NAME)
             a.update()
         self.mutate(fn, f"{names[kind]} (p.{idx + 1})")
@@ -1249,17 +1418,25 @@ class Viewer(QScrollArea):
         def fn(doc):
             a = doc[idx].add_ink_annot([up])
             a.set_colors(stroke=col)
-            a.set_border(width=12 if highlighter else float(o["width"]))
+            w = 12 if highlighter else float(o["width"])
+            a.set_border(width=w, dashes=None if highlighter else dash_array(o.get("dash", "solid"), w))
             if highlighter:
                 a.set_opacity(0.35)
+            elif float(o.get("opacity", 1.0)) < 1:
+                a.set_opacity(float(o.get("opacity", 1.0)))
             a.set_info(title=APP_NAME)
             a.update()
         self.mutate(fn, f"{'Highlighter' if highlighter else 'Pen'} (p.{idx + 1})")
 
     # -- pictures: signatures, stamps, images ---------------------------
-    def begin_place_image(self, png_bytes, aspect=None, repeat=None):
+    def begin_place_image(self, png_bytes, aspect=None, repeat=None, kind="stamp"):
+        """kind 'stamp': signature / stamp with the stamp settings (size, rotation, repeat).
+        kind 'picture': an ordinary picture: upright, its own size; click, or drag a box to size it."""
         self.place_repeat = repeat
+        self.place_kind = kind
         self._begin_place_image(png_bytes)
+        if kind == "picture":
+            self.message.emit("Click where the picture goes, or drag a box for its size. Esc cancels.")
 
     def _begin_place_image(self, png_bytes):
         img = QImage.fromData(png_bytes)
@@ -1274,22 +1451,29 @@ class Viewer(QScrollArea):
     def new_angle(self):
         """Pick the angle for the next stamp: the set angle plus a random wobble, like a real hand stamp."""
         o = self.opts()
+        if getattr(self, "place_kind", "stamp") == "picture":
+            self.stamp_angle = 0.0
+            return
         j = float(o.get("stamp_jitter", 0))
         self.stamp_angle = float(o.get("stamp_angle", 0)) + (random.uniform(-j, j) if j else 0.0)
 
     def _stamp_geometry(self, cx, cy, width_pt=None):
         """The rotated picture and the page rectangle (view coordinates) it will cover when centred at cx, cy."""
         img = self.pending_image
+        if width_pt is None and getattr(self, "place_kind", "stamp") == "picture":
+            # natural size at 150 dpi, at most 60 % of the page
+            pw, ph = self.page_sizes[self.current_page()] if self.page_sizes else (595, 842)
+            width_pt = min(img.width() * 72 / 150, pw * 0.6, ph * 0.6 * img.width() / max(1, img.height()))
         w_pt = width_pt or float(self.opts().get("stamp_w", 40.0)) / eng.PT_MM
         rot = img.transformed(QTransform().rotate(self.stamp_angle), Qt.SmoothTransformation) if abs(self.stamp_angle) > 0.05 else img
         k = w_pt / img.width()
         rw, rh = rot.width() * k, rot.height() * k
         return rot, pymupdf.Rect(cx - rw / 2, cy - rh / 2, cx + rw / 2, cy + rh / 2)
 
-    def commit_image(self, idx, p0, p1=None):
+    def commit_image(self, idx, p0, p1=None, width_pt=None):
         if self.pending_image is None:
             return
-        rot, rect = self._stamp_geometry(p0[0], p0[1])
+        rot, rect = self._stamp_geometry(p0[0], p0[1], width_pt)
         from dialogs import png_bytes
         data = png_bytes(rot)
         rect_un = rect * self.doc[idx].derotation_matrix
@@ -1530,6 +1714,7 @@ class Viewer(QScrollArea):
                      dir="auto", align="auto", digits=self.opts().get("text_digits", "auto"))
         self.inline = InlineEditor(self, idx, rect, text, style, "edit", fill)
         self.inline.sel = self.sel
+        self.inline.sel_set = self.sel_set
         return True
 
     def close_inline(self, commit=False):
@@ -1541,6 +1726,7 @@ class Viewer(QScrollArea):
             if commit:
                 e.apply()
         finally:
+            e.cleanup()
             e.hide()
             e.deleteLater()
 
@@ -1558,6 +1744,7 @@ class Viewer(QScrollArea):
             return
         if e.mode == "edit":
             self.sel = e.sel
+            self.sel_set = getattr(e, "sel_set", None)
             self.edit_selection(text, style, rect if e.moved else None)
         else:
             self.add_text_box(e.idx, rect, text, style)
@@ -1779,8 +1966,13 @@ class Viewer(QScrollArea):
     # count tool
     # ------------------------------------------------------------------
     # ------------------------------------------------------------------
-    # objects: select lines / images in the drawing, move & resize images, delete, layers
+    # objects: select lines, images, tables and markups; move, resize, rotate, delete, layers
     # ------------------------------------------------------------------
+    RECT_ANNOTS = {pymupdf.PDF_ANNOT_SQUARE, pymupdf.PDF_ANNOT_CIRCLE, pymupdf.PDF_ANNOT_FREE_TEXT,
+                   pymupdf.PDF_ANNOT_TEXT, pymupdf.PDF_ANNOT_STAMP}
+    VERTEX_ANNOTS = {pymupdf.PDF_ANNOT_LINE, pymupdf.PDF_ANNOT_POLY_LINE, pymupdf.PDF_ANNOT_POLYGON,
+                     pymupdf.PDF_ANNOT_INK}
+
     def objects(self, idx):
         o = self.objs_cache.get(idx)
         if o is None:
@@ -1804,11 +1996,84 @@ class Viewer(QScrollArea):
     def _handles(vr):
         return {"tl": vr.tl, "tr": vr.tr, "bl": vr.bl, "br": vr.br}
 
-    def _single_image(self, idx):
-        s = self.osel
-        if s and s["page"] == idx and len(s["items"]) == 1 and s["items"][0][0] == "image":
-            return s["items"][0][1]
+    # -- markups (annotations) as objects --
+    def annots_info(self, idx):
+        pg = self.doc[idx]
+        rm = pg.rotation_matrix
+        out = []
+        for a in pg.annots():
+            t = a.type[0]
+            if t == pymupdf.PDF_ANNOT_POPUP:
+                continue
+            subj = a.info.get("subject", "")
+            if subj.startswith(LABEL_TAG + "|"):
+                continue
+            verts = []
+            try:
+                v = a.vertices
+                if v and isinstance(v[0], (list, tuple)) and v and isinstance(v[0][0], (list, tuple)):
+                    for stroke in v:
+                        verts.append([pymupdf.Point(q) * rm for q in stroke])
+                elif v:
+                    verts.append([pymupdf.Point(q) * rm for q in v])
+            except Exception:
+                pass
+            ours = subj.startswith((MEASURE_TAG + "|", COUNT_TAG + "|"))
+            out.append({"xref": a.xref, "type": t, "rect": (a.rect * rm).normalize(), "verts": verts,
+                        "movable": not ours and (t in self.RECT_ANNOTS or t in self.VERTEX_ANNOTS),
+                        "resizable": not ours and t in self.RECT_ANNOTS and t != pymupdf.PDF_ANNOT_TEXT})
+        return out
+
+    def _pick_annot(self, idx, p, tol):
+        best = None
+        for info in self.annots_info(idx):
+            r = info["rect"]
+            if not (r.x0 - tol <= p.x <= r.x1 + tol and r.y0 - tol <= p.y <= r.y1 + tol):
+                continue
+            if info["type"] in self.VERTEX_ANNOTS and info["verts"]:
+                d = min(vectors.seg_dist(p, a, b) for st in info["verts"] for a, b in zip(st, st[1:] or st))
+                if d <= tol + 2:
+                    best = info["xref"]
+            else:
+                best = info["xref"]
+        return best
+
+    def _annot(self, idx, xref):
+        for info in self.annots_info(idx):
+            if info["xref"] == xref:
+                return info
         return None
+
+    # -- selection helpers --
+    def item_view_rect(self, idx, item):
+        kind, i = item
+        if kind == "annot":
+            info = self._annot(idx, i)
+            return info["rect"] if info else None
+        rec = vectors.record(self.objects(idx), kind, i)
+        return self._to_view(idx, rec["rect"]) if rec.get("rect") is not None else None
+
+    def _single(self, idx, kinds=("image", "table", "annot")):
+        s = self.osel
+        if s and s["page"] == idx and len(s["items"]) == 1 and s["items"][0][0] in kinds:
+            return s["items"][0]
+        return None
+
+    def _single_image(self, idx):
+        it = self._single(idx, ("image",))
+        return it[1] if it else None
+
+    def _can_resize(self, idx, item):
+        if item[0] in ("image", "table"):
+            return True
+        info = self._annot(idx, item[1])
+        return bool(info and info["resizable"])
+
+    def _can_move(self, idx, item):
+        if item[0] in ("image", "table"):
+            return True
+        info = self._annot(idx, item[1])
+        return bool(info and info["movable"])
 
     def obj_press(self, idx, pt, e):
         self.setFocus()
@@ -1816,17 +2081,24 @@ class Viewer(QScrollArea):
         p = pymupdf.Point(pt.x(), pt.y())
         tol_v = 7.0 / self.zoom
         shift = bool(e is not None and e.modifiers() & Qt.ShiftModifier)
-        i = self._single_image(idx)
-        if i is not None and e is not None:
-            vr = self._to_view(idx, o.images[i]["rect"])
-            for k, h in self._handles(vr).items():
-                if abs(h.x - p.x) <= tol_v and abs(h.y - p.y) <= tol_v:
-                    self.odrag = {"mode": k, "page": idx, "i": i, "orig": vr, "rect": vr, "p0": p}
+        one = self._single(idx)
+        if one and e is not None:
+            vr = self.item_view_rect(idx, one)
+            if vr is not None:
+                if self._can_resize(idx, one):
+                    for k, h in self._handles(vr).items():
+                        if abs(h.x - p.x) <= tol_v and abs(h.y - p.y) <= tol_v:
+                            self.odrag = {"mode": k, "page": idx, "item": one, "orig": vr, "rect": vr, "p0": p}
+                            return
+                if vr.contains(p) and self._can_move(idx, one):
+                    self.odrag = {"mode": "move", "page": idx, "item": one, "orig": vr, "rect": vr, "p0": p}
                     return
-            if vr.contains(p):
-                self.odrag = {"mode": "move", "page": idx, "i": i, "orig": vr, "rect": vr, "p0": p}
-                return
-        hit = vectors.pick(o, p * self.doc[idx].derotation_matrix, 4.0 / self.zoom)
+        hit = None
+        ax = self._pick_annot(idx, p, 4.0 / self.zoom)
+        if ax:
+            hit = ("annot", ax)
+        else:
+            hit = vectors.pick(o, p * self.doc[idx].derotation_matrix, 4.0 / self.zoom)
         if hit:
             items = list(self.osel["items"]) if (shift and self.osel and self.osel["page"] == idx) else []
             if hit in items:
@@ -1834,15 +2106,16 @@ class Viewer(QScrollArea):
             else:
                 items.append(hit)
             self.osel = {"page": idx, "items": items} if items else None
-            if hit[0] == "image" and len(items) == 1 and e is not None:
-                vr = self._to_view(idx, o.images[hit[1]]["rect"])
-                self.odrag = {"mode": "move", "page": idx, "i": hit[1], "orig": vr, "rect": vr, "p0": p}
+            if len(items) == 1 and e is not None and hit[0] != "path" and self._can_move(idx, hit):
+                vr = self.item_view_rect(idx, hit)
+                self.odrag = {"mode": "move", "page": idx, "item": hit, "orig": vr, "rect": vr, "p0": p}
         else:
             if not shift:
                 self.osel = None
             if e is not None:
                 self.draft = {"kind": "objbox", "page": idx, "pts": [(p.x, p.y), (p.x, p.y)]}
         self._obj_status()
+        self.selectionChanged.emit()
         for w in self.pages:
             w.update()
 
@@ -1857,7 +2130,8 @@ class Viewer(QScrollArea):
             else:
                 fixed = {"tl": o.br, "tr": o.bl, "bl": o.tr, "br": o.tl}[d["mode"]]
                 r = pymupdf.Rect(fixed, p).normalize()
-                if not (e.modifiers() & Qt.ShiftModifier):          # keep proportions (Shift = free)
+                keep = d["item"][0] == "image" and not (e.modifiers() & Qt.ShiftModifier)
+                if keep:          # pictures keep their proportions (Shift = free)
                     asp = o.width / max(1e-6, o.height)
                     w = max(r.width, r.height * asp)
                     h = w / asp
@@ -1876,7 +2150,7 @@ class Viewer(QScrollArea):
         d = self.odrag
         self.odrag = None
         if d and dragged and d["rect"] != d["orig"]:
-            self.set_image_rect(d["page"], d["i"], d["rect"])
+            self.set_item_rect(d["page"], d["item"], d["rect"], d["orig"])
             return
         dr = self.draft
         if dr and dr.get("kind") == "objbox" and dr["page"] == idx:
@@ -1884,8 +2158,12 @@ class Viewer(QScrollArea):
             (x0, y0), (x1, y1) = dr["pts"]
             if abs(x1 - x0) > 2 / self.zoom or abs(y1 - y0) > 2 / self.zoom:
                 crossing = x1 < x0                        # right-to-left = crossing, like AutoCAD
-                r = self._to_page(idx, pymupdf.Rect(x0, y0, x1, y1))
+                vr = pymupdf.Rect(x0, y0, x1, y1).normalize()
+                r = self._to_page(idx, vr)
                 found = vectors.select_box(self.objects(idx), r, crossing)
+                for info in self.annots_info(idx):
+                    if (crossing and info["rect"].intersects(vr)) or vr.contains(info["rect"]):
+                        found.append(("annot", info["xref"]))
                 keep = self.osel and self.osel["page"] == idx and e is not None and e.modifiers() & Qt.ShiftModifier
                 items = list(self.osel["items"]) if keep else []
                 for it in found:
@@ -1893,25 +2171,29 @@ class Viewer(QScrollArea):
                         items.append(it)
                 self.osel = {"page": idx, "items": items} if items else None
             self._obj_status()
+            self.selectionChanged.emit()
         for w in self.pages:
             w.update()
 
     def _obj_status(self):
         s = self.osel
         if not s or not s["items"]:
-            self.message.emit("Click a line or image to select it. Drag a box: left→right = fully inside, "
-                              "right→left = touching. Shift adds.")
+            self.message.emit("Click a line, picture, table or markup to select it. Drag a box: left→right = "
+                              "fully inside, right→left = touching. Shift adds.")
             return
         o = self.objects(s["page"])
-        n_img = sum(1 for k, _ in s["items"] if k == "image")
-        n_line = len(s["items"]) - n_img
-        lays = sorted({o.layer_of(o.paths[i] if k == "path" else o.images[i]) or "–" for k, i in s["items"]})
-        parts = []
-        if n_line:
-            parts.append(f"{n_line} line(s)")
-        if n_img:
-            parts.append(f"{n_img} image(s)")
-        self.message.emit(f"Selected: {', '.join(parts)}   Layer: {', '.join(lays)}   – Delete key removes them")
+        names = {"path": "line(s)", "image": "picture(s)", "table": "table(s)", "annot": "markup(s)"}
+        counts = {}
+        for k, _ in s["items"]:
+            counts[k] = counts.get(k, 0) + 1
+        lays = sorted({o.layer_of(vectors.record(o, k, i)) or "–" for k, i in s["items"] if k != "annot"})
+        txt = ", ".join(f"{n} {names[k]}" for k, n in counts.items())
+        lay = f"   Layer: {', '.join(lays)}" if lays else ""
+        self.message.emit(f"Selected: {txt}{lay}   – Delete key removes them")
+
+    def selection_kinds(self):
+        s = self.osel
+        return {k for k, _ in s["items"]} if s else set()
 
     def selected_layers(self):
         s = self.osel
@@ -1920,7 +2202,9 @@ class Viewer(QScrollArea):
         o = self.objects(s["page"])
         out = {}
         for k, i in s["items"]:
-            ob = o.paths[i] if k == "path" else o.images[i]
+            if k == "annot":
+                continue
+            ob = vectors.record(o, k, i)
             if ob["layer"]:
                 out[ob["layer"]] = o.layer_of(ob)
         return out
@@ -1934,7 +2218,8 @@ class Viewer(QScrollArea):
             pen = QPen(QColor(255, 120, 0, 210), 2.5)
             pen.setCapStyle(Qt.RoundCap)
             drawn = 0
-            for k, i in s["items"]:
+            for item in s["items"]:
+                k, i = item
                 if k == "path" and drawn < 20000:
                     p.setPen(pen)
                     p.setBrush(Qt.NoBrush)
@@ -1942,20 +2227,22 @@ class Viewer(QScrollArea):
                         a2, b2 = a * rm, b * rm
                         p.drawLine(QPointF(a2.x * z, a2.y * z), QPointF(b2.x * z, b2.y * z))
                         drawn += 1
-                elif k == "image":
-                    vr = self._to_view(idx, o.images[i]["rect"])
-                    if self.odrag and self.odrag["i"] == i and self.odrag["page"] == idx:
-                        vr = self.odrag["rect"]
-                        p.fillRect(QRectF(vr.x0 * z, vr.y0 * z, vr.width * z, vr.height * z), QColor(26, 115, 232, 40))
-                    p.setPen(QPen(QColor("#1A73E8"), 1.5, Qt.DashLine))
+                    continue
+                vr = self.item_view_rect(idx, item)
+                if vr is None:
+                    continue
+                if self.odrag and self.odrag["item"] == item and self.odrag["page"] == idx:
+                    vr = self.odrag["rect"]
+                    p.fillRect(QRectF(vr.x0 * z, vr.y0 * z, vr.width * z, vr.height * z), QColor(26, 115, 232, 40))
+                p.setPen(QPen(QColor("#1A73E8"), 1.5, Qt.DashLine))
+                p.setBrush(Qt.NoBrush)
+                p.drawRect(QRectF(vr.x0 * z - 2, vr.y0 * z - 2, vr.width * z + 4, vr.height * z + 4))
+                if len(s["items"]) == 1 and self._can_resize(idx, item):
+                    p.setPen(QPen(QColor("#1A73E8"), 1.5))
+                    p.setBrush(QColor("white"))
+                    for h in self._handles(vr).values():
+                        p.drawRect(QRectF(h.x * z - 5, h.y * z - 5, 10, 10))
                     p.setBrush(Qt.NoBrush)
-                    p.drawRect(QRectF(vr.x0 * z, vr.y0 * z, vr.width * z, vr.height * z))
-                    if len(s["items"]) == 1:
-                        p.setPen(QPen(QColor("#1A73E8"), 1.5))
-                        p.setBrush(QColor("white"))
-                        for h in self._handles(vr).values():
-                            p.drawRect(QRectF(h.x * z - 5, h.y * z - 5, 10, 10))
-                        p.setBrush(Qt.NoBrush)
         d = self.draft
         if d and d.get("kind") == "objbox" and d["page"] == idx:
             (x0, y0), (x1, y1) = d["pts"]
@@ -1968,33 +2255,216 @@ class Viewer(QScrollArea):
             p.drawRect(QRectF(QPointF(x0 * z, y0 * z), QPointF(x1 * z, y1 * z)).normalized())
             p.setBrush(Qt.NoBrush)
 
-    def select_image_at(self, idx, view_rect):
+    def select_item_near(self, idx, kind, view_rect):
+        """After a change, select the object (picture / table) that now covers view_rect."""
         o = self.objects(idx)
+        lst = o.images if kind == "image" else o.tables
         best = None
-        for i, im in enumerate(o.images):
-            vr = self._to_view(idx, im["rect"])
+        for i, rec in enumerate(lst):
+            if rec.get("rect") is None:
+                continue
+            vr = self._to_view(idx, rec["rect"])
             d = abs(vr.x0 - view_rect.x0) + abs(vr.y0 - view_rect.y0) + abs(vr.x1 - view_rect.x1) + abs(vr.y1 - view_rect.y1)
             if best is None or d < best[0]:
                 best = (d, i)
-        if best and best[0] < 8:
-            self.osel = {"page": idx, "items": [("image", best[1])]}
+        if best and best[0] < 12:
+            self.osel = {"page": idx, "items": [(kind, best[1])]}
             self._obj_status()
+            self.selectionChanged.emit()
             for w in self.pages:
                 w.update()
 
-    def set_image_rect(self, idx, i, view_rect):
+    def select_image_at(self, idx, view_rect):
+        self.select_item_near(idx, "image", view_rect)
+
+    def _keep_tool(self):
+        if self.tool != "objects":
+            self.set_tool("objects")
+
+    def set_item_rect(self, idx, item, view_rect, orig=None):
+        kind, i = item
+        if kind == "table":
+            rec = self.objects(idx).tables[i]
+            spec = json.loads(rec["table"])
+            self.place_table(idx, view_rect, spec, replace=item)
+            return
+        if kind == "annot":
+            self._move_annot(idx, i, orig or self.item_view_rect(idx, item), view_rect)
+            return
         o = self.objects(idx)
         new_page = self._to_page(idx, view_rect)
 
         def fn(doc):
-            vectors.move_image(doc, o, i, new_page)
-        self.mutate(fn, f"Move / resize image (p.{idx + 1})")
-        if self.tool != "objects":
-            self.set_tool("objects")
-        self.select_image_at(idx, view_rect)
+            vectors.move_image(doc, o, i, new_page, kind)
+        self.mutate(fn, f"Move / resize picture (p.{idx + 1})")
+        self._keep_tool()
+        self.select_item_near(idx, kind, view_rect)
+
+    def set_image_rect(self, idx, i, view_rect):
+        self.set_item_rect(idx, ("image", i), view_rect)
 
     def image_view_rect(self, idx, i):
         return self._to_view(idx, self.objects(idx).images[i]["rect"])
+
+    def rotate_item(self, idx, item, degrees):
+        """Turn a picture or table around its centre (any angle)."""
+        kind, i = item
+        o = self.objects(idx)
+        rec = vectors.record(o, kind, i)
+        vr = self._to_view(idx, rec["rect"])
+        c = pymupdf.Point((vr.x0 + vr.x1) / 2, (vr.y0 + vr.y1) / 2)
+        rv = pymupdf.Matrix(1, 0, 0, 1, -c.x, -c.y) * pymupdf.Matrix(degrees) * pymupdf.Matrix(1, 0, 0, 1, c.x, c.y)
+        rm = self.doc[idx].rotation_matrix
+        d_page = rm * rv * ~rm
+
+        def fn(doc):
+            vectors.transform_object(doc, o, kind, i, d_page)
+        self.mutate(fn, f"Rotate picture {degrees:g}° (p.{idx + 1})")
+        self._keep_tool()
+        new = (vr * rv).normalize() if degrees % 90 == 0 else vr
+        self.select_item_near(idx, kind, new)
+
+    def flip_item(self, idx, item, horizontal=True):
+        kind, i = item
+        o = self.objects(idx)
+        vr = self._to_view(idx, vectors.record(o, kind, i)["rect"])
+        c = pymupdf.Point((vr.x0 + vr.x1) / 2, (vr.y0 + vr.y1) / 2)
+        f = pymupdf.Matrix(-1, 0, 0, 1, 0, 0) if horizontal else pymupdf.Matrix(1, 0, 0, -1, 0, 0)
+        rv = pymupdf.Matrix(1, 0, 0, 1, -c.x, -c.y) * f * pymupdf.Matrix(1, 0, 0, 1, c.x, c.y)
+        rm = self.doc[idx].rotation_matrix
+        d_page = rm * rv * ~rm
+
+        def fn(doc):
+            vectors.transform_object(doc, o, kind, i, d_page)
+        self.mutate(fn, f"Mirror picture (p.{idx + 1})")
+        self._keep_tool()
+        self.select_item_near(idx, kind, vr)
+
+    def opacity_item(self, idx, item, alpha):
+        kind, i = item
+        o = self.objects(idx)
+        vr = self._to_view(idx, vectors.record(o, kind, i)["rect"])
+        ok = {}
+
+        def fn(doc):
+            ok["v"] = vectors.set_opacity(doc, doc[idx], o, kind, i, alpha)
+        self.mutate(fn, f"Picture opacity {alpha * 100:.0f} % (p.{idx + 1})")
+        self._keep_tool()
+        self.select_item_near(idx, kind, vr)
+
+    def front_item(self, idx, item):
+        kind, i = item
+        o = self.objects(idx)
+        vr = self._to_view(idx, vectors.record(o, kind, i)["rect"])
+        if not vectors.record(o, kind, i).get("top"):
+            self.message.emit("This picture is part of a group in the file and cannot be brought to front.")
+            return
+
+        def fn(doc):
+            vectors.bring_to_front(doc, doc[idx], o, kind, i)
+        self.mutate(fn, f"Bring to front (p.{idx + 1})")
+        self._keep_tool()
+        self.select_item_near(idx, kind, vr)
+
+    def _move_annot(self, idx, xref, old_v, new_v):
+        """Move / resize a markup (shape, line, arrow, pen stroke, note, text box)."""
+        dm = self.doc[idx].derotation_matrix
+
+        def fn(doc):
+            pg = doc[idx]
+            a = self._find_annot(pg, xref)
+            if not a:
+                return
+            t = a.type[0]
+            if t in self.RECT_ANNOTS:
+                a.set_rect(self._to_page(idx, new_v))
+                a.update()
+                return
+            # shapes with points: re-create them moved
+            d = (pymupdf.Point(new_v.x0, new_v.y0) * dm) - (pymupdf.Point(old_v.x0, old_v.y0) * dm)
+            v = a.vertices
+            col, border, ends, op, info = a.colors, a.border, a.line_ends, a.opacity, a.info
+            pg.delete_annot(a)
+            if t == pymupdf.PDF_ANNOT_INK:
+                b = pg.add_ink_annot([[(q[0] + d.x, q[1] + d.y) for q in st] for st in v])
+            elif t == pymupdf.PDF_ANNOT_LINE:
+                b = pg.add_line_annot(pymupdf.Point(v[0]) + d, pymupdf.Point(v[1]) + d)
+            elif t == pymupdf.PDF_ANNOT_POLYGON:
+                b = pg.add_polygon_annot([(q[0] + d.x, q[1] + d.y) for q in v])
+            else:
+                b = pg.add_polyline_annot([(q[0] + d.x, q[1] + d.y) for q in v])
+            self._copy_style(b, col, border, ends, op, info)
+        self.mutate(fn, f"Move markup (p.{idx + 1})")
+        self._keep_tool()
+        self._reselect_annot(idx, new_v)
+
+    @staticmethod
+    def _copy_style(b, col, border, ends, op, info):
+        b.set_colors(stroke=col.get("stroke") or None, fill=col.get("fill") or None)
+        dashes = border.get("dashes") or None
+        b.set_border(width=border.get("width", 1) if border.get("width", -1) >= 0 else 1,
+                     dashes=list(dashes) if dashes and dashes != -1 else None)
+        if ends and any(ends):
+            b.set_line_ends(*ends)
+        if op is not None and op >= 0:
+            b.set_opacity(op)
+        b.set_info(content=info.get("content", ""), title=info.get("title", APP_NAME), subject=info.get("subject", ""))
+        b.update()
+
+    def _reselect_annot(self, idx, view_rect):
+        best = None
+        for info in self.annots_info(idx):
+            r = info["rect"]
+            d = abs(r.x0 - view_rect.x0) + abs(r.y0 - view_rect.y0)
+            if best is None or d < best[0]:
+                best = (d, info["xref"])
+        if best:
+            self.osel = {"page": idx, "items": [("annot", best[1])]}
+            self._obj_status()
+            self.selectionChanged.emit()
+            for w in self.pages:
+                w.update()
+
+    def style_selection(self, style):
+        """Change colour / width / line type / ends / fill / opacity of the selected markups."""
+        s = self.osel
+        if not s:
+            return False
+        xs = [i for k, i in s["items"] if k == "annot"]
+        if not xs:
+            return False
+        idx = s["page"]
+
+        def fn(doc):
+            pg = doc[idx]
+            for x in xs:
+                a = self._find_annot(pg, x)
+                if not a:
+                    continue
+                t = a.type[0]
+                hl = t in (pymupdf.PDF_ANNOT_HIGHLIGHT, pymupdf.PDF_ANNOT_UNDERLINE, pymupdf.PDF_ANNOT_STRIKE_OUT,
+                           pymupdf.PDF_ANNOT_SQUIGGLY)
+                if t == pymupdf.PDF_ANNOT_FREE_TEXT or t == pymupdf.PDF_ANNOT_TEXT:
+                    a.set_colors(stroke=style["color"])
+                elif t in (pymupdf.PDF_ANNOT_SQUARE, pymupdf.PDF_ANNOT_CIRCLE, pymupdf.PDF_ANNOT_POLYGON):
+                    a.set_colors(stroke=style["color"], fill=style["fill"] if style.get("fill") else None)
+                elif t == pymupdf.PDF_ANNOT_LINE:
+                    a.set_colors(stroke=style["color"], fill=style["color"] if (style.get("start", 0) in CLOSED_ENDS or
+                                                                                 style.get("end", 0) in CLOSED_ENDS) else None)
+                else:
+                    a.set_colors(stroke=style["color"])
+                if not hl and t not in (pymupdf.PDF_ANNOT_TEXT, pymupdf.PDF_ANNOT_FREE_TEXT):
+                    a.set_border(width=style["width"], dashes=dash_array(style.get("dash"), style["width"]))
+                if t in (pymupdf.PDF_ANNOT_LINE, pymupdf.PDF_ANNOT_POLY_LINE):
+                    a.set_line_ends(style.get("start", 0), style.get("end", 0))
+                a.set_opacity(style.get("opacity", 1.0))
+                a.update()
+        self.mutate(fn, f"Change style of {len(xs)} markup(s) (p.{idx + 1})")
+        self._keep_tool()
+        self.osel = {"page": idx, "items": [("annot", x) for x in xs]}
+        for w in self.pages:
+            w.update()
+        return True
 
     def delete_selected_objects(self):
         s = self.osel
@@ -2002,9 +2472,23 @@ class Viewer(QScrollArea):
             return
         idx, items = s["page"], list(s["items"])
         o = self.objects(idx)
+        xs = [i for k, i in items if k == "annot"]
+        rest = [it for it in items if it[0] != "annot"]
 
         def fn(doc):
-            vectors.delete_objects(doc, o, items)
+            if rest:
+                vectors.delete_objects(doc, o, rest)
+            pg = doc[idx]
+            for x in xs:
+                a = self._find_annot(pg, x)
+                if a:
+                    subject = a.info.get("subject", "")
+                    mid = subject.split("|")[-1] if subject.startswith((MEASURE_TAG + "|", COUNT_TAG + "|")) else None
+                    pg.delete_annot(a)
+                    if mid:
+                        for b in list(pg.annots()):
+                            if b.info.get("subject", "").split("|")[-1] == mid:
+                                pg.delete_annot(b)
         self.mutate(fn, f"Delete {len(items)} object(s) (p.{idx + 1})")
         self.osel = None
         self._obj_status()
@@ -2019,63 +2503,90 @@ class Viewer(QScrollArea):
         self._restore(self.snapshot_bytes(), self._anchor())     # reload, so the layer list is read again
         self.layersChanged.emit()
 
+    # ------------------------------------------------------------------
+    # tables (kept in the file as one object, so they can be edited later)
+    # ------------------------------------------------------------------
     def begin_table(self, spec):
         self.pending_table = spec
         self.set_tool("table")
         self.message.emit("Drag a box on the page where the table should go. Esc cancels.")
 
     def commit_table(self, idx, rect):
-        """rect: view coordinates. Lines are drawn as vectors, each cell's text is fitted into its cell."""
         spec = self.pending_table
         self.set_tool(None)
         self.pending_table = None
-        if not spec or rect.width < 10 or rect.height < 6:
-            return
+        if spec and rect.width >= 10 and rect.height >= 6:
+            self.place_table(idx, rect, spec)
+
+    @classmethod
+    def draw_table(cls, pg, rect, spec):
+        """Draw a table into rect of an upright page (used for a small one-page PDF that becomes the table)."""
         cells = spec["cells"]
         rows, cols = len(cells), len(cells[0])
-        dm = self.doc[idx].derotation_matrix
-        R = self.total_rotation(idx)
-        rtl = spec.get("rtl")
-        rh, cw = rect.height / rows, rect.width / cols
+        rtl = bool(spec.get("rtl"))
+        colw = spec.get("colw") or [1] * cols
+        colw = (list(colw) + [1] * cols)[:cols]
+        tot = float(sum(colw)) or 1.0
+        xs = [rect.x0]
+        for c in (colw[::-1] if rtl else colw):
+            xs.append(xs[-1] + rect.width * c / tot)
+        weights = [max(1, max((str(c).count("\n") + 1) for c in row)) for row in cells]
+        ys = [rect.y0]
+        for wgt in weights:
+            ys.append(ys[-1] + rect.height * wgt / sum(weights))
         lw = float(spec.get("width", 0.8))
-        line, head_bg = tuple(spec["line"]), tuple(spec["head_bg"])
-        size = float(spec["size"])
+        size = float(spec.get("size", 10))
+        sh = pg.new_shape()
+        if spec.get("header"):
+            sh.draw_rect(pymupdf.Rect(rect.x0, ys[0], rect.x1, ys[1]))
+            sh.finish(color=None, fill=tuple(spec.get("head_bg", (0.9, 0.9, 0.9))), width=0)
+        sh.draw_rect(rect)
+        for y in ys[1:-1]:
+            sh.draw_line((rect.x0, y), (rect.x1, y))
+        for x in xs[1:-1]:
+            sh.draw_line((x, rect.y0), (x, rect.y1))
+        sh.finish(color=tuple(spec.get("line", (0.2, 0.2, 0.2))), width=lw)
+        sh.commit()
+        for i in range(rows):
+            for j in range(cols):
+                t = str(cells[i][j] or "").strip()
+                if not t:
+                    continue
+                jj = cols - 1 - j if rtl else j
+                cr = pymupdf.Rect(xs[jj], ys[i], xs[jj + 1], ys[i + 1])
+                pad = min(3.0, cr.width * 0.08)
+                lines = t.count("\n") + 1
+                th = min(cr.height - 2, size * 1.35 * lines)
+                box = pymupdf.Rect(cr.x0 + pad, cr.y0 + (cr.height - th) / 2, cr.x1 - pad, cr.y0 + (cr.height + th) / 2)
+                r2l = rtl or is_rtl(t)
+                al = "center" if spec.get("align") == "center" else ("right" if r2l else "left")
+                cls._put_text(pg, box, t, size, (0, 0, 0), bool(spec.get("header") and i == 0), False,
+                              direction="rtl" if r2l else "ltr", align=al)
 
-        def cell_rect(i, j):
-            jj = cols - 1 - j if rtl else j
-            return pymupdf.Rect(rect.x0 + jj * cw, rect.y0 + i * rh, rect.x0 + (jj + 1) * cw, rect.y0 + (i + 1) * rh)
+    def place_table(self, idx, view_rect, spec, replace=None):
+        """Put (or re-put) a table. It is stored as one object with its data, for editing later."""
+        vr = pymupdf.Rect(view_rect).normalize()
+        tdoc = pymupdf.open()
+        tp = tdoc.new_page(width=vr.width, height=vr.height)
+        self.draw_table(tp, tp.rect, spec)
+        rect_un = self._to_page(idx, vr)
+        R = self.total_rotation(idx)
+        o = self.objects(idx) if replace else None
+        data = json.dumps(spec, ensure_ascii=False)
+        rows, cols = len(spec["cells"]), len(spec["cells"][0])
 
         def fn(doc):
-            pg = doc[idx]
-            sh = pg.new_shape()
-            if spec.get("header"):
-                hr = pymupdf.Rect(rect.x0, rect.y0, rect.x1, rect.y0 + rh) * dm
-                sh.draw_rect(hr.normalize())
-                sh.finish(color=None, fill=head_bg, width=0)
-            sh.draw_rect((rect * dm).normalize())
-            for i in range(1, rows):
-                y = rect.y0 + i * rh
-                sh.draw_line(pymupdf.Point(rect.x0, y) * dm, pymupdf.Point(rect.x1, y) * dm)
-            for j in range(1, cols):
-                x = rect.x0 + j * cw
-                sh.draw_line(pymupdf.Point(x, rect.y0) * dm, pymupdf.Point(x, rect.y1) * dm)
-            sh.finish(color=line, width=lw)
-            sh.commit()
-            for i in range(rows):
-                for j in range(cols):
-                    t = (cells[i][j] or "").strip()
-                    if not t:
-                        continue
-                    cr = cell_rect(i, j)
-                    pad = min(3.0, cw * 0.08)
-                    # vertically centred: a box of one text height in the middle of the cell
-                    lines = t.count("\n") + 1
-                    th = min(cr.height - 2, size * 1.35 * lines)
-                    box = pymupdf.Rect(cr.x0 + pad, cr.y0 + (cr.height - th) / 2, cr.x1 - pad, cr.y0 + (cr.height + th) / 2)
-                    al = "center" if spec.get("align") == "center" else ("right" if (rtl or is_rtl(t)) else "left")
-                    self._put_text(pg, box * dm, t, size, (0, 0, 0), bool(spec.get("header") and i == 0), False,
-                                   rotate=R, direction="rtl" if (rtl or is_rtl(t)) else "ltr", align=al)
-        self.mutate(fn, f"Table {rows}×{cols} (p.{idx + 1})")
+            if replace:
+                vectors.delete_objects(doc, o, [replace])
+            x = doc[idx].show_pdf_page(rect_un, tdoc, 0, rotate=R)
+            doc.xref_set_key(x, "DATable", pymupdf.get_pdf_str(data))
+        self.mutate(fn, f"{'Edit' if replace else 'Insert'} table {rows}×{cols} (p.{idx + 1})")
+        tdoc.close()
+        self.set_tool("objects")
+        self.select_item_near(idx, "table", vr)
+
+    def table_spec(self, idx, i):
+        return json.loads(self.objects(idx).tables[i]["table"])
 
     def count_totals(self):
         tot = {}
@@ -2084,24 +2595,45 @@ class Viewer(QScrollArea):
                 tot[m["count"]] = tot.get(m["count"], 0) + 1
         return tot
 
+    def count_style(self, group):
+        st = (self.opts().get("count_styles") or {}).get(group)
+        return st or default_count_style(group)
+
     def commit_count(self, idx, pt):
         o = self.opts()
         group = (o.get("count_group") or "Item").strip() or "Item"
-        col = tuple(o["color"])
+        style = self.count_style(group)
+        col = tuple(style["color"])
+        shape = style["shape"]
         k = self.count_totals().get(group, 0) + 1
         mid = uuid.uuid4().hex[:8]
-        c = pymupdf.Point(pt.x(), pt.y()) * self.doc[idx].derotation_matrix
-        rad = 6.0
+        dm = self.doc[idx].derotation_matrix
+        rad = float(o.get("count_size", 7.0))
+        cx, cy = pt.x(), pt.y()
         R = self.total_rotation(idx)
-        lab_view = pymupdf.Rect(pt.x() + 7, pt.y() - 6, pt.x() + 7 + 6 * len(str(k)) + 6, pt.y() + 6)
-        lab_un = lab_view * self.doc[idx].derotation_matrix
+        pts_v = symbol_points(shape, cx, cy, rad)
+        lab_view = pymupdf.Rect(cx + rad + 1, cy - 6, cx + rad + 1 + 6 * len(str(k)) + 6, cy + 6)
+        lab_un = lab_view * dm
 
         def fn(doc):
             pg = doc[idx]
-            a = pg.add_circle_annot(pymupdf.Rect(c.x - rad, c.y - rad, c.x + rad, c.y + rad))
-            a.set_colors(stroke=col, fill=col)
-            a.set_opacity(0.55)
-            a.set_border(width=1)
+            box = (pymupdf.Rect(cx - rad, cy - rad, cx + rad, cy + rad) * dm).normalize()
+            if shape == "circle":
+                a = pg.add_circle_annot(box)
+                a.set_colors(stroke=col, fill=col)
+            elif shape == "square":
+                a = pg.add_rect_annot(box)
+                a.set_colors(stroke=col, fill=col)
+            elif shape in ("cross", "check"):
+                a = pg.add_ink_annot([[tuple(pymupdf.Point(q) * dm) for q in st] for st in pts_v])
+                a.set_colors(stroke=col)
+                a.set_border(width=2.2)
+            else:
+                a = pg.add_polygon_annot([tuple(pymupdf.Point(q) * dm) for q in pts_v[0]])
+                a.set_colors(stroke=col, fill=col)
+            if shape not in ("cross", "check"):
+                a.set_border(width=0.8)
+                a.set_opacity(0.85)
             a.set_info(content=f"{group} #{k}", subject=f"{COUNT_TAG}|{group}|{mid}", title=APP_NAME)
             a.update()
             lab = pg.add_freetext_annot(lab_un, str(k), fontsize=8, fontname="helv", text_color=col,
@@ -2110,6 +2642,16 @@ class Viewer(QScrollArea):
             lab.update()
         self.mutate(fn, f"Count {group} #{k} (p.{idx + 1})")
         self.message.emit(f"{group}: {k}")
+
+    def count_legend_spec(self):
+        """A table spec: symbol, item, number – for all counts in the file."""
+        tot = self.count_totals()
+        rows = [["", "Item", "Count"]]
+        for g in sorted(tot):
+            rows.append([SYMBOL_CHAR.get(self.count_style(g)["shape"], "●"), g, str(tot[g])])
+        rows.append(["", "Total", str(sum(tot.values()))])
+        return dict(cells=rows, header=True, rtl=False, size=10, line=(0.2, 0.2, 0.2), head_bg=(0.92, 0.85, 0.85),
+                    width=0.8, align="center", colw=[1, 3, 1.5])
 
     def goto_rect(self, idx, rect):
         w = self.pages[idx]

@@ -7,7 +7,7 @@ from pathlib import Path
 import pymupdf
 from PySide6.QtCore import QPointF, QSize, Qt, QTimer
 from PySide6.QtGui import QAction, QActionGroup, QColor, QIcon, QKeySequence
-from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDockWidget, QFileDialog,
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QGridLayout, QPushButton, QDialog, QDialogButtonBox, QDockWidget, QFileDialog,
                                QHBoxLayout, QInputDialog, QLabel, QMainWindow, QMenu, QMessageBox,
                                QProgressDialog, QSpinBox, QStackedWidget, QTabBar, QTabWidget, QToolButton,
                                QVBoxLayout, QWidget)
@@ -38,7 +38,10 @@ class MainWindow(QMainWindow):
                      "text_bold": bool(store.get("text_bold", False)), "text_italic": bool(store.get("text_italic", False)),
                      "stamp_w": float(store.get("stamp_w", 40)), "stamp_angle": float(store.get("stamp_angle", 0)),
                      "stamp_jitter": float(store.get("stamp_jitter", 6)), "stamp_repeat": bool(store.get("stamp_repeat", True)),
-                     "count_group": store.get("count_group", "Item")}
+                     "count_group": store.get("count_group", "Item"), "dash": store.get("dash", "solid"),
+                     "start": int(store.get("start", 0)), "end": int(store.get("end", 0)),
+                     "fill_on": bool(store.get("fill_on", False)), "fill": tuple(store.get("fill", (1.0, 0.9, 0.6))),
+                     "opacity": float(store.get("opacity", 1.0)), "count_styles": dict(store.get("count_styles", {}))}
         self.A = {}
         self.icon_actions = []
         self.threads = []
@@ -54,6 +57,12 @@ class MainWindow(QMainWindow):
         lay.setSpacing(0)
         self.ribbon = Ribbon()
         lay.addWidget(self.ribbon)
+        self.text_host = QWidget()          # the text formatting bar appears here while text is being typed
+        tl = QVBoxLayout(self.text_host)
+        tl.setContentsMargins(0, 0, 0, 0)
+        tl.setSpacing(0)
+        self.text_host.hide()
+        lay.addWidget(self.text_host)
         self.tabs = QTabBar()
         self.tabs.setObjectName("docTabs")
         self.tabs.setTabsClosable(True)
@@ -199,6 +208,19 @@ class MainWindow(QMainWindow):
         a("images_pdf", "Images to PDF", "images_pdf", self.images_to_pdf,
           tip="Make a PDF from photos or scans: order them, choose how many per page")
         a("table", "Table", "table", self.insert_table, tip="Insert a table: write it, then drag a box on the page")
+        a("count_legend", "Count table", "table", self.count_legend, tip="Insert a table with every counted item, its symbol and number")
+        a("obj_size", "Size…", "fit_page", lambda: self.obj_cmd("size"), tip="Exact size, position and angle (double-click also works)")
+        a("obj_rot_l", "Turn left", "rotate_l", lambda: self.obj_cmd("rot", -90))
+        a("obj_rot_r", "Turn right", "rotate_r", lambda: self.obj_cmd("rot", 90))
+        a("obj_flip", "Mirror", "compare", lambda: self.obj_cmd("flip"))
+        a("obj_front", "To front", "move_up", lambda: self.obj_cmd("front"), tip="Draw it on top of everything")
+        a("obj_opacity", "Opacity", "night", tip="Make the picture see-through")
+        om = QMenu(self)
+        for v_ in (100, 75, 50, 25):
+            om.addAction(f"{v_} %", lambda *_, x=v_: self.obj_cmd("opacity", x / 100))
+        self.A["obj_opacity"].setMenu(om)
+        a("obj_edit", "Edit table", "table", lambda: self.obj_cmd("edit"), tip="Change the text, rows, columns of the selected table")
+        a("obj_delete", "Delete", "trash", lambda: self.obj_cmd("delete"), tip="Delete the selected objects (Delete key)")
         a("language", "Language", "lang", tip="English / العربية")
         lm = QMenu(self)
         for code, label in (("en", "English"), ("ar", "العربية")):
@@ -221,7 +243,7 @@ class MainWindow(QMainWindow):
         self.A["add_text"].setCheckable(True)
         a("delete_text", "Delete text", "erase", self.delete_text, None, tip="Remove the selected text")
         a("redact", "Redact", "redact", self.redact, None, tip="Black out selected text permanently")
-        a("insert_image", "Add image", "image", self.add_image)
+        a("insert_image", "Picture", "image", self.add_image, tip="Insert a picture (photo, logo, drawing). Then move / resize it freely")
         # annotate
         a("highlight", "Highlight", "highlight", lambda: self.annotate("highlight"))
         a("underline", "Underline", "underline", lambda: self.annotate("underline"))
@@ -287,7 +309,8 @@ class MainWindow(QMainWindow):
                           "rot_r", "extract", "up", "down", "signature", "date_stamp", "ratio", "markups_csv", "snap",
                           "zoom_in", "zoom_out", "fit_width", "fit_page", "actual", "view_l", "view_r", "night",
                           "first", "prev", "next", "last", "show_nav", "show_bm", "show_layers", "show_hist",
-                          "show_mk", "table", "print_page", "print_view", "print_scale", "print_poster", "print_nup", "print_pdf",
+                          "show_mk", "table", "count_legend", "obj_size", "obj_rot_l", "obj_rot_r", "obj_flip", "obj_front",
+                          "obj_opacity", "obj_edit", "obj_delete", "print_page", "print_view", "print_scale", "print_poster", "print_nup", "print_pdf",
                           "compare"] + ["t_" + t for t in TOOLS]
         self.needs_sel = ["edit_text", "delete_text", "redact", "highlight", "underline", "strike", "hlnote", "copy", "translate"]
 
@@ -295,7 +318,8 @@ class MainWindow(QMainWindow):
     # ribbon
     # ------------------------------------------------------------------
     def _build_ribbon(self):
-        """Seven tabs. Each group: the main command as a big button, the rest as small buttons in columns."""
+        """Tabs follow the job: File → Home (everyday) → Edit (text & objects) → Insert → Annotate → Pages →
+        Measure → View. Main command = big button, related ones = small buttons beside it."""
         A = self.A
         r = self.ribbon
         t = r.add("File")
@@ -304,30 +328,35 @@ class MainWindow(QMainWindow):
         t.group("Print", A["print"], (A["print_page"], A["print_view"], A["t_print_area"]),
                 (A["print_scale"], A["print_poster"], A["print_nup"]))
         t.group("Export", (A["word"], A["images"], A["text_extract"]), (A["print_pdf"],))
-        t.group("Convert", A["images_pdf"])
+        t.group("Convert", A["images_pdf"], (A["split"], A["merge"]))
         t.group("Info", (A["props"], A["shortcuts"], A["about"]), (A["update"], A["close"], A["exit"]))
 
         t = r.add("Home")
-        t.group("Undo", (A["undo"], A["redo"]))
-        t.group("Tools", A["t_select"], A["t_objects"], A["t_hand"], A["find"])
-        t.group("Edit", A["edit_text"], A["add_text"], A["highlight"], A["signature"])
+        t.group("Undo", (A["undo"], A["redo"], A["copy"]))
+        t.group("Select", A["t_select"], A["t_objects"], A["t_hand"])
+        t.group("Find", A["find"])
+        t.group("Quick tools", A["add_text"], A["edit_text"], A["highlight"], A["signature"])
         t.group("Zoom", (A["zoom_in"], A["zoom_out"]), (A["fit_width"], A["fit_page"]))
         t.group("Navigate", (A["first"], A["prev"]), self._page_spin_widget(), (A["next"], A["last"]))
         t.group("Print", A["print"])
 
         t = r.add("Edit")
         t.group("Text", A["edit_text"], A["add_text"], (A["delete_text"], A["redact"], A["copy"]))
-        t.group("Objects", A["t_objects"])
-        t.group("Insert", A["insert_image"], A["table"], A["signature"], (A["date_stamp"],))
-        t.group("Stamp settings", self._stamp_widget())
+        t.group("Objects", A["t_objects"], (A["obj_size"], A["obj_rot_l"], A["obj_rot_r"]),
+                (A["obj_flip"], A["obj_front"], A["obj_opacity"]), (A["obj_edit"], A["obj_delete"]))
         t.group("Translate", A["translate"])
         t.group("History", A["show_hist"], (A["undo"], A["redo"]))
+
+        t = r.add("Insert")
+        t.group("Insert", A["insert_image"], A["table"], A["t_note"], (A["ins_blank"], A["ins_pdf"]))
+        t.group("Sign & stamp", A["signature"], (A["date_stamp"],))
+        t.group("Stamp settings", self._stamp_widget())
 
         t = r.add("Annotate")
         t.group("Text markup", A["highlight"], (A["underline"], A["strike"], A["hlnote"]))
         t.group("Draw", A["t_pen"], A["t_pen_hl"], (A["t_line"], A["t_arrow"]), (A["t_rect"], A["t_ellipse"]))
-        t.group("Comment", A["t_note"], (A["show_mk"],))
-        t.group("Style", self._style_widget())
+        t.group("Line style", self._style_widget())
+        t.group("Comments", A["t_note"], (A["show_mk"], A["t_objects"]))
 
         t = r.add("Pages")
         t.group("Organise", A["del_pages"], A["extract"], (A["ins_blank"], A["ins_pdf"]))
@@ -339,7 +368,7 @@ class MainWindow(QMainWindow):
         t = r.add("Measure")
         t.group("Scale", A["t_calib"], A["ratio"], self._scale_widget())
         t.group("Measure", A["t_len"], A["t_area"], (A["snap"],))
-        t.group("Count", A["t_count"], self._count_widget())
+        t.group("Count", A["t_count"], self._count_widget(), (A["count_legend"],))
         t.group("Results", A["show_mk"], (A["markups_csv"],))
         t.group("Revisions", A["compare"])
 
@@ -365,22 +394,70 @@ class MainWindow(QMainWindow):
         return w
 
     def _style_widget(self):
+        """Colour, width, line type, line ends, fill and opacity – for new drawings and for selected markups."""
         from dialogs import color_button
+        import pymupdf as _p
         w = QWidget()
-        form = QHBoxLayout(w)
-        form.setContentsMargins(0, 6, 0, 0)
-        self.col_btn = color_button(QColor.fromRgbF(*self.opts["color"]))
-        self.col_btn.changed.connect(self._style_changed)
+        g = QGridLayout(w)
+        g.setContentsMargins(0, 2, 0, 0)
+        g.setHorizontalSpacing(6)
+        g.setVerticalSpacing(2)
+        o = self.opts
+        self.col_btn = color_button(QColor.fromRgbF(*o["color"]))
         self.width_box = QComboBox()
-        for x in ("1", "2", "3", "4", "6", "8"):
+        for x in ("0.5", "1", "1.5", "2", "3", "4", "6", "8"):
             self.width_box.addItem(x)
-        self.width_box.setCurrentText(str(int(self.opts["width"])))
-        self.width_box.currentTextChanged.connect(self._style_changed)
-        form.addWidget(QLabel("Colour"))
-        form.addWidget(self.col_btn)
-        form.addWidget(QLabel("Width"))
-        form.addWidget(self.width_box)
+        self.width_box.setCurrentText(f"{o['width']:g}")
+        self.dash_box = QComboBox()
+        for key, label in (("solid", "━━━  Solid"), ("dashed", "─ ─ ─  Dashed"), ("dotted", "·······  Dotted"),
+                           ("dashdot", "─ · ─  Dash-dot")):
+            self.dash_box.addItem(label, key)
+        self.dash_box.setCurrentIndex(max(0, self.dash_box.findData(o.get("dash", "solid"))))
+        ends = [("None", _p.PDF_ANNOT_LE_NONE), ("→ Open arrow", _p.PDF_ANNOT_LE_OPEN_ARROW),
+                ("▶ Closed arrow", _p.PDF_ANNOT_LE_CLOSED_ARROW), ("● Circle", _p.PDF_ANNOT_LE_CIRCLE),
+                ("■ Square", _p.PDF_ANNOT_LE_SQUARE), ("◆ Diamond", _p.PDF_ANNOT_LE_DIAMOND),
+                ("| Bar", _p.PDF_ANNOT_LE_BUTT), ("/ Slash", _p.PDF_ANNOT_LE_SLASH)]
+        self.start_box, self.end_box = QComboBox(), QComboBox()
+        for box, key in ((self.start_box, "start"), (self.end_box, "end")):
+            for label, v in ends:
+                box.addItem(label, v)
+            box.setCurrentIndex(max(0, box.findData(int(o.get(key, 0)))))
+        self.fill_chk = QCheckBox("Fill")
+        self.fill_chk.setChecked(bool(o.get("fill_on")))
+        self.fill_btn = color_button(QColor.fromRgbF(*o.get("fill", (1.0, 0.9, 0.6))))
+        self.op_box = QComboBox()
+        for v in (100, 75, 50, 25):
+            self.op_box.addItem(f"{v} %", v / 100)
+        self.op_box.setCurrentIndex(max(0, self.op_box.findData(float(o.get("opacity", 1.0)))))
+        g.addWidget(QLabel("Colour"), 0, 0)
+        g.addWidget(self.col_btn, 0, 1)
+        g.addWidget(QLabel("Width"), 0, 2)
+        g.addWidget(self.width_box, 0, 3)
+        g.addWidget(QLabel("Line"), 0, 4)
+        g.addWidget(self.dash_box, 0, 5)
+        g.addWidget(QLabel("Start"), 1, 0)
+        g.addWidget(self.start_box, 1, 1, 1, 3)
+        g.addWidget(QLabel("End"), 1, 4)
+        g.addWidget(self.end_box, 1, 5)
+        g.addWidget(self.fill_chk, 2, 0)
+        g.addWidget(self.fill_btn, 2, 1)
+        g.addWidget(QLabel("Opacity"), 2, 2)
+        g.addWidget(self.op_box, 2, 3)
+        self.apply_style_btn = QPushButton("Apply to selected")
+        self.apply_style_btn.setToolTip("Give the selected markups (Select objects tool) this style")
+        self.apply_style_btn.clicked.connect(self._apply_style_selected)
+        g.addWidget(self.apply_style_btn, 2, 4, 1, 2)
+        self.col_btn.changed.connect(self._style_changed)
+        self.fill_btn.changed.connect(self._style_changed)
+        self.fill_chk.toggled.connect(self._style_changed)
+        for box in (self.width_box, self.dash_box, self.start_box, self.end_box, self.op_box):
+            box.currentIndexChanged.connect(self._style_changed)
         return w
+
+    def _apply_style_selected(self):
+        v = self.cur()
+        if not v or not v.style_selection(self.opts):
+            self.statusBar().showMessage("Select markups first: Select objects tool, then click them.", 5000)
 
     def _scale_widget(self):
         w = QWidget()
@@ -397,10 +474,18 @@ class MainWindow(QMainWindow):
         return w
 
     def _style_changed(self, *_):
-        self.opts["color"] = self.col_btn.color()
-        self.opts["width"] = float(self.width_box.currentText())
-        self.store.set("color", list(self.opts["color"]))
-        self.store.set("width", self.opts["width"])
+        o = self.opts
+        o["color"] = self.col_btn.color()
+        o["width"] = float(self.width_box.currentText())
+        o["dash"] = self.dash_box.currentData()
+        o["start"], o["end"] = int(self.start_box.currentData()), int(self.end_box.currentData())
+        o["fill_on"], o["fill"] = self.fill_chk.isChecked(), self.fill_btn.color()
+        o["opacity"] = float(self.op_box.currentData())
+        for k in ("color", "width", "dash", "start", "end", "fill_on", "fill", "opacity"):
+            self.store.set(k, list(o[k]) if isinstance(o[k], tuple) else o[k])
+        v = self.cur()
+        if v and v.tool == "objects" and "annot" in v.selection_kinds():
+            v.style_selection(o)          # selected markups follow the style right away
 
     def _unit_changed(self, u):
         v = self.cur()
@@ -482,6 +567,7 @@ class MainWindow(QMainWindow):
         v.requestCalibrate.connect(self._calibrate)
         v.requestObjectMenu.connect(self._object_menu)
         v.requestImageSize.connect(self._image_size)
+        v.requestTableEdit.connect(self._table_edit)
         v.layersChanged.connect(lambda: self.layers.refresh())
         v.requestPrintArea.connect(lambda idx, clip: self.print_doc({'range': 'area'}, area=(idx, clip)))
         self.stack.addWidget(v)
@@ -773,18 +859,57 @@ class MainWindow(QMainWindow):
         compare.CompareDialog(self, v.snapshot_bytes(), Path(v.path).name, v.current_page(), others).exec()
 
     def _count_widget(self):
+        from dialogs import color_button
+        import viewer as _v
         w = QWidget()
-        h = QVBoxLayout(w)
-        h.setContentsMargins(0, 4, 0, 0)
+        g = QGridLayout(w)
+        g.setContentsMargins(0, 2, 0, 0)
+        g.setVerticalSpacing(2)
         self.count_box = QComboBox()
         self.count_box.setEditable(True)
         self.count_box.addItems(["Item", "Door", "Window", "Column", "Light", "Socket", "Sprinkler", "AC unit"])
         self.count_box.setCurrentText(self.opts.get("count_group", "Item"))
         self.count_box.setMinimumWidth(120)
-        self.count_box.currentTextChanged.connect(lambda t: self.opts.__setitem__("count_group", t))
-        h.addWidget(QLabel("Count what"))
-        h.addWidget(self.count_box)
+        self.sym_box = QComboBox()
+        for shp in _v.COUNT_SHAPES:
+            self.sym_box.addItem(f"{_v.SYMBOL_CHAR[shp]}  {shp.capitalize()}", shp)
+        self.sym_col = color_button("#CC1111")
+        g.addWidget(QLabel("Count what"), 0, 0)
+        g.addWidget(self.count_box, 0, 1, 1, 2)
+        g.addWidget(QLabel("Symbol"), 1, 0)
+        g.addWidget(self.sym_box, 1, 1)
+        g.addWidget(self.sym_col, 1, 2)
+        self.count_box.currentTextChanged.connect(self._count_group_changed)
+        self.sym_box.currentIndexChanged.connect(self._count_style_changed)
+        self.sym_col.changed.connect(self._count_style_changed)
+        self._count_group_changed(self.count_box.currentText())
         return w
+
+    def _count_group_changed(self, t):
+        import viewer as _v
+        self.opts["count_group"] = t
+        st = self.opts["count_styles"].get(t) or _v.default_count_style(t)
+        self._count_sync = True
+        self.sym_box.setCurrentIndex(max(0, self.sym_box.findData(st["shape"])))
+        self.sym_col.c = QColor.fromRgbF(*st["color"])
+        self.sym_col.paint()
+        self._count_sync = False
+
+    def _count_style_changed(self, *_):
+        if getattr(self, "_count_sync", False):
+            return
+        g = self.count_box.currentText().strip() or "Item"
+        self.opts["count_styles"][g] = {"shape": self.sym_box.currentData(), "color": list(self.sym_col.color())}
+        self.store.set("count_styles", self.opts["count_styles"])
+
+    def count_legend(self):
+        v = self.need()
+        if not v:
+            return
+        if not v.count_totals():
+            self.statusBar().showMessage("Nothing counted yet. Use Count, then click the items.", 5000)
+            return
+        v.begin_table(v.count_legend_spec())
 
     def _temp_pdf(self, v):
         fd, tmp = tempfile.mkstemp(suffix=".pdf")
@@ -991,7 +1116,7 @@ class MainWindow(QMainWindow):
             if img.isNull():
                 QMessageBox.warning(self, APP_NAME, "Could not read this image.")
                 return
-            v.begin_place_image(dialogs.png_bytes(img), img.width() / img.height(), repeat=False)
+            v.begin_place_image(dialogs.png_bytes(img), img.width() / img.height(), repeat=False, kind="picture")
 
     def stamp_library(self):
         v = self.need()
@@ -1059,9 +1184,20 @@ class MainWindow(QMainWindow):
         acts = {}
         if n:
             acts[m.addAction(tr("Delete selected") + f" ({n})")] = ("del",)
-            i = v._single_image(idx)
-            if i is not None:
-                acts[m.addAction(tr("Size and position…"))] = ("size", i)
+            one = v._single(idx)
+            if one:
+                acts[m.addAction(tr("Size and position…"))] = ("cmd", "size")
+                if one[0] == "table":
+                    acts[m.addAction(tr("Edit table"))] = ("cmd", "edit")
+                if one[0] in ("image", "table"):
+                    acts[m.addAction(tr("Turn left"))] = ("cmd", "rot", -90)
+                    acts[m.addAction(tr("Turn right"))] = ("cmd", "rot", 90)
+                    acts[m.addAction(tr("Mirror"))] = ("cmd", "flip")
+                    acts[m.addAction(tr("To front"))] = ("cmd", "front")
+                    for x in (75, 50, 25, 100):
+                        acts[m.addAction(tr("Opacity") + f" {x} %")] = ("cmd", "opacity", x / 100)
+            if "annot" in v.selection_kinds():
+                acts[m.addAction(tr("Apply current style"))] = ("style",)
             lays = v.selected_layers()
             if lays:
                 m.addSeparator()
@@ -1078,8 +1214,10 @@ class MainWindow(QMainWindow):
             return
         if a[0] == "del":
             v.delete_selected_objects()
-        elif a[0] == "size":
-            self._image_size(idx, a[1], v)
+        elif a[0] == "cmd":
+            self.obj_cmd(a[1], a[2] if len(a) > 2 else None)
+        elif a[0] == "style":
+            v.style_selection(self.opts)
         elif a[0] == "layer":
             self.delete_layer(a[1], a[2], v)
         elif a[0] == "hide":
@@ -1099,12 +1237,63 @@ class MainWindow(QMainWindow):
             v.delete_layer(ocg, name)
             self.layers.refresh()
 
-    def _image_size(self, idx, i, v=None):
+    def _image_size(self, idx, i, v=None, kind="image"):
         v = v if isinstance(v, Viewer) else (self.sender() if isinstance(self.sender(), Viewer) else self.cur())
-        r = v.image_view_rect(idx, i)
+        r = v.item_view_rect(idx, (kind, i))
         d = dialogs.ImageSizeDialog(self, r, v.page_sizes[idx])
         if d.exec() == QDialog.Accepted:
-            v.set_image_rect(idx, i, d.rect())
+            new = d.rect()
+            if new != r:
+                v.set_item_rect(idx, (kind, i), new)
+            ang = d.angle.value()
+            if abs(ang) > 0.05 and kind != "annot":
+                one = v._single(idx)
+                if one:
+                    v.rotate_item(idx, one, ang)
+
+    def _table_edit(self, idx, i, v=None):
+        v = v if isinstance(v, Viewer) else (self.sender() if isinstance(self.sender(), Viewer) else self.cur())
+        spec = v.table_spec(idx, i)
+        d = dialogs.TableDialog(self, spec)
+        if d.exec() == QDialog.Accepted:
+            v.place_table(idx, v.item_view_rect(idx, ("table", i)), d.spec(), replace=("table", i))
+
+    def obj_cmd(self, cmd, arg=None):
+        """Commands for the object selected with the Select objects tool."""
+        v = self.need()
+        if not v:
+            return
+        if v.tool != "objects" or not v.osel:
+            self.A["t_objects"].setChecked(True)
+            v.set_tool("objects")
+            self.statusBar().showMessage("Click the picture, table or markup first, then use this command again.", 6000)
+            return
+        idx = v.osel["page"]
+        if cmd == "delete":
+            v.delete_selected_objects()
+            return
+        one = v._single(idx)
+        if not one:
+            self.statusBar().showMessage("Select one object for this command.", 5000)
+            return
+        kind, i = one
+        if cmd == "size":
+            self._image_size(idx, i, v, kind)
+        elif cmd == "edit":
+            if kind == "table":
+                self._table_edit(idx, i, v)
+            else:
+                self.statusBar().showMessage("Select a table first.", 4000)
+        elif kind not in ("image", "table"):
+            self.statusBar().showMessage("This command works on pictures and tables.", 4000)
+        elif cmd == "rot":
+            v.rotate_item(idx, one, arg)
+        elif cmd == "flip":
+            v.flip_item(idx, one)
+        elif cmd == "front":
+            v.front_item(idx, one)
+        elif cmd == "opacity":
+            v.opacity_item(idx, one, arg)
 
     def set_language(self, code):
         if code == self.store.get("lang", "en"):

@@ -1418,11 +1418,11 @@ class ImagesToPdfDialog(QDialog):
 class TableDialog(QDialog):
     """Write a table; afterwards drag a box on the page to place it."""
 
-    def __init__(self, parent):
+    def __init__(self, parent, spec=None):
         super().__init__(parent)
         from PySide6.QtWidgets import QTableWidget, QTableWidgetItem
         self._Item = QTableWidgetItem
-        self.setWindowTitle("Insert table")
+        self.setWindowTitle("Edit table" if spec else "Insert table")
         self.resize(760, 520)
         lay = QVBoxLayout(self)
         top = QHBoxLayout()
@@ -1447,8 +1447,19 @@ class TableDialog(QDialog):
         top.addStretch()
         lay.addLayout(top)
         self.table = QTableWidget(4, 3)
-        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.horizontalHeader().setSectionsMovable(False)
+        self.table.horizontalHeader().setToolTip("Drag the column borders here to change column widths")
         lay.addWidget(self.table, 1)
+        ed = QHBoxLayout()
+        for text, fn in (("+ Row", lambda: self._insert(True)), ("− Row", lambda: self._remove(True)),
+                         ("+ Column", lambda: self._insert(False)), ("− Column", lambda: self._remove(False)),
+                         ("Equal widths", self._equal)):
+            b = QPushButton(text)
+            b.clicked.connect(fn)
+            ed.addWidget(b)
+        ed.addStretch()
+        ed.addWidget(QLabel("Column widths: drag the borders between the column letters"))
+        lay.addLayout(ed)
         st = QHBoxLayout()
         self.size = QSpinBox()
         self.size.setRange(5, 40)
@@ -1471,8 +1482,70 @@ class TableDialog(QDialog):
         st.addStretch()
         lay.addLayout(st)
         lay.addWidget(QLabel("Tip: paste cells copied from Excel with Ctrl+V. After OK, drag a box on the page."))
-        lay.addWidget(_buttons(self, "Place on page"))
+        lay.addWidget(_buttons(self, "Apply" if spec else "Place on page"))
         self.table.installEventFilter(self)
+        if spec:
+            self.load(spec)
+
+    def load(self, spec):
+        cells = spec["cells"]
+        self.rows.blockSignals(True)
+        self.cols.blockSignals(True)
+        self.rows.setValue(len(cells))
+        self.cols.setValue(len(cells[0]))
+        self.rows.blockSignals(False)
+        self.cols.blockSignals(False)
+        self._resize()
+        for i, row in enumerate(cells):
+            for j, v in enumerate(row):
+                self.table.setItem(i, j, self._Item(str(v)))
+        self.header.setChecked(bool(spec.get("header")))
+        self.rtl.setChecked(bool(spec.get("rtl")))
+        self.size.setValue(int(spec.get("size", 10)))
+        self.width.setValue(float(spec.get("width", 0.8)))
+        self.line.c = QColor.fromRgbF(*spec.get("line", (0.2, 0.2, 0.2)))
+        self.line.paint()
+        self.head_bg.c = QColor.fromRgbF(*spec.get("head_bg", (0.9, 0.85, 0.85)))
+        self.head_bg.paint()
+        self.align.setCurrentIndex(max(0, self.align.findData(spec.get("align", "center"))))
+        colw = spec.get("colw")
+        if colw:
+            tot = sum(colw) or 1
+            avail = max(300, self.table.viewport().width() or 600)
+            for j, c in enumerate(colw[:self.table.columnCount()]):
+                self.table.setColumnWidth(j, max(30, int(avail * c / tot)))
+
+    def _insert(self, row):
+        if row:
+            r = self.table.currentRow() + 1 if self.table.currentRow() >= 0 else self.table.rowCount()
+            self.table.insertRow(r)
+            self.rows.blockSignals(True)
+            self.rows.setValue(self.table.rowCount())
+            self.rows.blockSignals(False)
+        else:
+            c = self.table.currentColumn() + 1 if self.table.currentColumn() >= 0 else self.table.columnCount()
+            self.table.insertColumn(c)
+            self.cols.blockSignals(True)
+            self.cols.setValue(self.table.columnCount())
+            self.cols.blockSignals(False)
+
+    def _remove(self, row):
+        if row and self.table.rowCount() > 1:
+            self.table.removeRow(max(0, self.table.currentRow()) if self.table.currentRow() >= 0 else self.table.rowCount() - 1)
+            self.rows.blockSignals(True)
+            self.rows.setValue(self.table.rowCount())
+            self.rows.blockSignals(False)
+        elif not row and self.table.columnCount() > 1:
+            self.table.removeColumn(self.table.currentColumn() if self.table.currentColumn() >= 0 else self.table.columnCount() - 1)
+            self.cols.blockSignals(True)
+            self.cols.setValue(self.table.columnCount())
+            self.cols.blockSignals(False)
+
+    def _equal(self):
+        n = self.table.columnCount()
+        w = max(40, (self.table.viewport().width() - 4) // max(1, n))
+        for j in range(n):
+            self.table.setColumnWidth(j, w)
 
     def _resize(self):
         self.table.setRowCount(self.rows.value())
@@ -1511,7 +1584,8 @@ class TableDialog(QDialog):
                           for j in range(self.table.columnCount())])
         return dict(cells=cells, header=self.header.isChecked(), rtl=self.rtl.isChecked(), size=self.size.value(),
                     line=self.line.color(), head_bg=self.head_bg.color(), width=self.width.value(),
-                    align=self.align.currentData())
+                    align=self.align.currentData(),
+                    colw=[max(10, self.table.columnWidth(j)) for j in range(self.table.columnCount())])
 
 
 # --------------------------------------------------------------------------
@@ -1537,6 +1611,11 @@ class ImageSizeDialog(QDialog):
             self.fields[key] = sp
         self.lock = QCheckBox("Keep proportions")
         self.lock.setChecked(True)
+        self.angle = QDoubleSpinBox()
+        self.angle.setRange(-360, 360)
+        self.angle.setDecimals(1)
+        self.angle.setSuffix(" °")
+        self.angle.setToolTip("Turn the picture around its centre")
         self.fields["w"].valueChanged.connect(lambda v: self._linked("w", v))
         self.fields["h"].valueChanged.connect(lambda v: self._linked("h", v))
         form.addRow("From left", self.fields["x"])
@@ -1544,6 +1623,7 @@ class ImageSizeDialog(QDialog):
         form.addRow("Width", self.fields["w"])
         form.addRow("Height", self.fields["h"])
         form.addRow(self.lock)
+        form.addRow("Rotate by", self.angle)
         form.addRow(_buttons(self, "Apply"))
         self._busy = False
 

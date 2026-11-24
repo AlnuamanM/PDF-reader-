@@ -60,6 +60,53 @@ def _ratio_text(n):
     return f"1:{n:.0f}" if abs(n - round(n)) < 0.05 or n >= 20 else f"1:{n:.2f}"
 
 
+def _paper_name(qsize):
+    """Our paper name for a Qt page size (None if it is not one of ours)."""
+    for label, pid in PAPERS:
+        if pid is not None and QPageSize(pid).id() == qsize.id():
+            return label
+    return None
+
+
+# Windows paper numbers (DMPAPER_*)
+_DM_PAPER = {9: "A4", 8: "A3", 66: "A2", 1: "Letter", 5: "Legal", 3: "Tabloid / Ledger"}
+
+
+def driver_preferences(printer_name, hwnd=0):
+    """Show the printer driver's own preferences window (Windows only).
+    Returns a dict of what was chosen, {} when cancelled, None when not possible here."""
+    import sys
+    if not sys.platform.startswith("win") or not printer_name:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        winspool = ctypes.WinDLL("winspool.drv")
+        h = wintypes.HANDLE()
+        if not winspool.OpenPrinterW(ctypes.c_wchar_p(printer_name), ctypes.byref(h), None):
+            return None
+        try:
+            DocumentPropertiesW = winspool.DocumentPropertiesW
+            DocumentPropertiesW.restype = ctypes.c_long
+            size = DocumentPropertiesW(wintypes.HWND(hwnd), h, ctypes.c_wchar_p(printer_name), None, None, 0)
+            if size <= 0:
+                return None
+            buf = ctypes.create_string_buffer(size)
+            DocumentPropertiesW(wintypes.HWND(hwnd), h, ctypes.c_wchar_p(printer_name), buf, None, 2)  # DM_OUT_BUFFER
+            r = DocumentPropertiesW(wintypes.HWND(hwnd), h, ctypes.c_wchar_p(printer_name), buf, buf, 2 | 4 | 8)
+            if r != 1:       # IDOK
+                return {}
+            raw = buf.raw
+            short = lambda off: int.from_bytes(raw[off:off + 2], "little", signed=True)
+            # DEVMODEW: 64 bytes device name, then fixed fields
+            return {"orientation": short(76), "paper": _DM_PAPER.get(short(78)), "copies": short(86),
+                    "dpi": short(90), "color": short(92), "duplex": short(94)}
+        finally:
+            winspool.ClosePrinter(h)
+    except Exception:
+        return None
+
+
 def plan(doc, job, src):
     """Turn the options into a list of sheets. The same plan drives the preview, the printer and Save as PDF."""
     n = len(doc)
@@ -309,11 +356,12 @@ def _layout_for(sh):
     return QPageLayout(size, orient, QMarginsF(0, 0, 0, 0))
 
 
-def print_sheets(parent, printer, sheets, data, job):
+def print_sheets(parent, printer, sheets, data, job, keep_driver=False):
     """Send the sheets to a QPrinter (a real printer or a PDF file). Returns True when finished."""
     rnd = Renderer(data, job)
     printer.setFullPage(True)
-    printer.setPageLayout(_layout_for(sheets[0]))
+    if not keep_driver:
+        printer.setPageLayout(_layout_for(sheets[0]))
     painter = QPainter()
     if not painter.begin(printer):
         rnd.close()
@@ -331,7 +379,8 @@ def print_sheets(parent, printer, sheets, data, job):
                 ok = False
                 break
             if k > 0:
-                printer.setPageLayout(_layout_for(sh))
+                if not keep_driver:
+                    printer.setPageLayout(_layout_for(sh))
                 printer.newPage()
             res = printer.resolution()
             painter.resetTransform()
@@ -497,6 +546,10 @@ class PrintCenter(QDialog):
         self.b_print.setDefault(True)
         self.b_print.clicked.connect(self.do_print)
         btns.addWidget(self.b_pdf)
+        self.b_quick = QPushButton("Quick print (Windows)…")
+        self.b_quick.setToolTip("Print with the normal Windows print window, pages fitted to the paper")
+        self.b_quick.clicked.connect(self.quick_print)
+        btns.addWidget(self.b_quick)
         btns.addStretch()
         btns.addWidget(cancel)
         btns.addWidget(self.b_print)
@@ -523,10 +576,21 @@ class PrintCenter(QDialog):
         names = QPrinterInfo.availablePrinterNames()
         self.printer.addItems(names or ["(no printer found – use Save as PDF)"])
         self.printer.setEnabled(bool(names))
-        props = QPushButton("Printer properties…")
+        prefs = QPushButton("Printer preferences…")
+        prefs.setToolTip("The printer's own settings window (paper, tray, quality, colour, both sides …)")
+        prefs.clicked.connect(self.driver_prefs)
+        props = QPushButton("Windows print window…")
+        props.setToolTip("Choose the printer and its settings in the normal Windows print window")
         props.clicked.connect(self.printer_props)
         lay.addRow(self.printer)
-        lay.addRow(props)
+        row0 = QHBoxLayout()
+        row0.addWidget(prefs)
+        row0.addWidget(props)
+        lay.addRow(row0)
+        self.drv_note = QLabel("")
+        self.drv_note.setWordWrap(True)
+        self.drv_note.setStyleSheet("color: #1E8E3E;")
+        lay.addRow(self.drv_note)
         self.copies = QSpinBox()
         self.copies.setRange(1, 999)
         self.collate = QCheckBox("Collate")
@@ -682,6 +746,7 @@ class PrintCenter(QDialog):
         self.ratio.currentTextChanged.connect(self.changed)
         self.sg.buttonToggled.connect(self.changed)
         self.printer.currentIndexChanged.connect(self.changed)
+        self.printer.currentIndexChanged.connect(self._printer_changed)
         self._enable()
 
     def _read(self):
@@ -772,6 +837,11 @@ class PrintCenter(QDialog):
         self.store.set("print", keep)
         self.store.save()
 
+    def _printer_changed(self, *_):
+        if not getattr(self, "_sync", False):
+            self.sys_printer = None
+            self.drv_note.setText("")
+
     def _printer(self):
         pr = self.sys_printer or QPrinter(QPrinter.HighResolution)
         if not self.sys_printer:
@@ -785,15 +855,86 @@ class PrintCenter(QDialog):
         return pr
 
     def printer_props(self):
+        """Windows print window: the printer keeps every setting made there (also the driver's own ones)."""
         pr = QPrinter(QPrinter.HighResolution)
         pr.setPrinterName(self.printer.currentText())
         d = QPrintDialog(pr, self)
         d.setOption(QPrintDialog.PrintToFile, False)
         if d.exec() == QDialog.Accepted:
             self.sys_printer = pr
+            self._take_from_printer(pr)
+            self.drv_note.setText("Using the settings from the Windows print window.")
+
+    def _take_from_printer(self, pr):
+        """Show the printer's settings in this window (paper, orientation, both sides, colour, copies)."""
+        self._sync = True
+        try:
             if pr.printerName():
                 self.printer.setCurrentText(pr.printerName())
             self.copies.setValue(max(1, pr.copyCount()))
+            self.duplex.setCurrentIndex({QPrinter.DuplexLongSide: 1, QPrinter.DuplexShortSide: 2}.get(pr.duplex(), 0))
+            self.color.setCurrentIndex(1 if pr.colorMode() == QPrinter.GrayScale else 0)
+            size = pr.pageLayout().pageSize()
+            name = _paper_name(size)
+            if name:
+                self.paper.setCurrentText(name)
+            self.orient.setCurrentIndex(2 if pr.pageLayout().orientation() == QPageLayout.Landscape else 1)
+        finally:
+            self._sync = False
+        self.changed()
+
+    def driver_prefs(self):
+        """Open the printer driver's own preferences window (Windows) and use what was chosen there."""
+        name = self.printer.currentText()
+        res = driver_preferences(name, int(self.winId()))
+        if res is None:
+            self.printer_props()       # not on Windows / not possible: use the print window instead
+            return
+        if not res:
+            return
+        self._sync = True
+        try:
+            if "copies" in res:
+                self.copies.setValue(max(1, res["copies"]))
+            if "duplex" in res:
+                self.duplex.setCurrentIndex({1: 0, 2: 1, 3: 2}.get(res["duplex"], 0))
+            if "color" in res:
+                self.color.setCurrentIndex(1 if res["color"] == 1 else 0)
+            if res.get("paper"):
+                self.paper.setCurrentText(res["paper"])
+            if "orientation" in res:
+                self.orient.setCurrentIndex(2 if res["orientation"] == 2 else 1)
+            if res.get("dpi") and res["dpi"] > 0:
+                q = 150 if res["dpi"] <= 200 else 600 if res["dpi"] >= 600 else 300
+                self.dpi.setCurrentIndex(max(0, self.dpi.findData(q)))
+        finally:
+            self._sync = False
+        self.sys_printer = None
+        self.drv_note.setText("Printer preferences applied: " + ", ".join(
+            x for x in (res.get("paper"), {1: "portrait", 2: "landscape"}.get(res.get("orientation")),
+                        {2: "both sides", 3: "both sides (short edge)"}.get(res.get("duplex")),
+                        "black & white" if res.get("color") == 1 else None) if x))
+        self.changed()
+
+    def quick_print(self):
+        """Print with the Windows print window only: every page fitted to the paper chosen there."""
+        self._read()
+        pr = QPrinter(QPrinter.HighResolution)
+        pr.setPrinterName(self.printer.currentText())
+        pr.setDocName(self.src.get("name", APP_NAME))
+        d = QPrintDialog(pr, self)
+        d.setOption(QPrintDialog.PrintToFile, False)
+        if d.exec() != QDialog.Accepted:
+            return
+        job = dict(self.job)
+        job.update(paper=_paper_name(pr.pageLayout().pageSize()) or "A4", scale="fit", poster=False, nup=1,
+                   orient="auto", range="all")
+        fr, to = pr.fromPage(), pr.toPage()
+        if fr > 0 and to >= fr:
+            job.update(range="pages", pages=f"{fr}-{to}")
+        sheets, _ = plan(self.renderer.doc, job, self.src)
+        if sheets and print_sheets(self, pr, sheets, self.src["data"], job, keep_driver=True):
+            self.accept()
 
     def do_print(self):
         self._read()

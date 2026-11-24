@@ -22,7 +22,7 @@ class _Handle(QLabel):
         self.ed = editor
         self.setCursor(Qt.SizeAllCursor)
         self.setToolTip("Drag to move the text")
-        self.setStyleSheet("QLabel { background: palette(mid); color: palette(window); padding: 3px 7px; "
+        self.setStyleSheet("QLabel { background: #1A73E8; color: white; padding: 0px 6px; font-size: 10px; "
                            "border-radius: 4px; font-weight: 600; }")
         self._start = None
 
@@ -66,8 +66,8 @@ class _Grip(QWidget):
 
 
 class InlineEditor(QFrame):
-    BAR_H = 68
-    BAR_W = 600
+    BAR_H = 16          # the small move strip above the text box (the formatting bar sits under the ribbon)
+    BAR_W = 0
 
     def __init__(self, viewer, idx, rect, text, style, mode, fill):
         super().__init__(viewer.pages[idx])
@@ -82,19 +82,20 @@ class InlineEditor(QFrame):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
 
-        bar = QFrame()
+        host = getattr(viewer.main, "text_host", None)
+        bar = QFrame(host)
+        self.bar = bar
         bar.setObjectName("inlineBar")
-        bar.setFixedHeight(self.BAR_H)
-        rows = QVBoxLayout(bar)
-        rows.setContentsMargins(6, 2, 6, 2)
-        rows.setSpacing(2)
+        bar.setFixedHeight(40)
+        rows = QHBoxLayout(bar)
+        rows.setContentsMargins(8, 3, 8, 3)
+        rows.setSpacing(10)
         h = QHBoxLayout()
         h.setSpacing(4)
         h2 = QHBoxLayout()
         h2.setSpacing(4)
         rows.addLayout(h)
         rows.addLayout(h2)
-        h.addWidget(_Handle(self))
         self.font_box = QFontComboBox()
         self.font_box.setFixedWidth(170)
         self.font_box.setToolTip("Font (all fonts installed on this computer)")
@@ -174,8 +175,25 @@ class InlineEditor(QFrame):
         hint = QLabel("Enter = new line")
         hint.setStyleSheet("color: palette(mid);")
         h2.addWidget(hint)
-        bar.setStyleSheet("QFrame#inlineBar { background: palette(window); border: 1px solid palette(mid); }")
-        lay.addWidget(bar)
+        bar.setStyleSheet("QFrame#inlineBar { background: palette(base); border-bottom: 1px solid palette(mid); }")
+        title = QLabel("Text")
+        title.setStyleSheet("font-weight:600;")
+        h.insertWidget(0, title)
+        if host is not None:
+            host.layout().addWidget(bar)
+            host.show()
+        else:
+            lay.addWidget(bar)
+        self.handle = _Handle(self)
+        self.handle.setFixedHeight(self.BAR_H)
+        strip = QHBoxLayout()
+        strip.setContentsMargins(0, 0, 0, 0)
+        self.hpad = QWidget()
+        self.hpad.setFixedWidth(0)
+        strip.addWidget(self.hpad)
+        strip.addWidget(self.handle)
+        strip.addStretch()
+        lay.addLayout(strip)
 
         self.edit = QPlainTextEdit()
         self.edit.setFrameShape(QFrame.NoFrame)
@@ -210,6 +228,14 @@ class InlineEditor(QFrame):
             self.edit.selectAll()
 
     # ---- look ----
+    def cleanup(self):
+        """Remove the formatting bar from under the ribbon."""
+        host = getattr(self.viewer.main, "text_host", None)
+        self.bar.hide()
+        self.bar.deleteLater()
+        if host is not None and host.layout().count() <= 1:
+            host.hide()
+
     def _font_picked(self, *_):
         self.style["font"] = self.font_box.currentFont().family()
         self._style_changed()
@@ -314,6 +340,7 @@ class InlineEditor(QFrame):
         y = max(0, int(self.pt.y() * z) - self.BAR_H)
         self.edit.setFixedWidth(edit_w)
         self.pad.setFixedWidth(off)
+        self.hpad.setFixedWidth(off)
         self.setFixedWidth(w)
         self.move(x, y)
         self._fit_height()

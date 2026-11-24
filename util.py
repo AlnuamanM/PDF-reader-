@@ -14,16 +14,20 @@ UPDATE_REPO = "AlnuamanM/DA-PDF-Reader-releases"
 
 # Shown once after the program was updated to this version.
 WHATS_NEW = [
-    "Select objects tool (Home / Edit): click lines or images of a drawing, or drag a box like AutoCAD",
-    "Delete selected lines or images with the Delete key",
-    "Move an image by dragging it, resize it from its corners, or double-click it for exact size in mm",
-    "Delete a whole CAD layer: Layers panel → Delete layer, or right-click a selected line",
-    "Plus everything from 3.7: Arabic interface, multi-line text, round stamps, images to PDF, tables",
+    "The text formatting bar now sits under the ribbon; a small Move tab stays on the text box",
+    "Tables stay editable: double-click to change text, rows, columns and column widths; drag to move, corners to resize",
+    "Pictures: move, resize, turn, mirror, opacity, bring to front, exact size (Edit → Objects)",
+    "Insert → Picture is separate from stamps: upright, own size, click or drag a box",
+    "Count symbols per item type (square, star, triangle…) and a Count table with totals",
+    "Easier text selection: drag from empty space for a box, double-click = word, triple-click = line, Shift+click extends, Ctrl+A",
+    "Tabs regrouped by task: File, Home, Edit, Insert, Annotate, Pages, Measure, View",
+    "Printing: the printer's own preferences window, the Windows print window, and Quick print",
+    "Line styles: dashed / dotted / dash-dot, arrow and end styles, fill colour, opacity; drawn markups can be selected later and moved or restyled",
 ]
 
 # Shown in Help > About and on the home page. Edit these lines to change the credits.
 CREDITS = {
-    "version": "3.8",
+    "version": "3.9",
     "name_en": "Architect Al-Nu'man Munther",
     "name_ar": "المهندس المعماري النعمان منذر",
     "title_en": "Engineer &amp; Project Manager",
