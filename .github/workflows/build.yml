@@ -12,13 +12,15 @@ jobs:
           python-version: "3.12"
       - run: pip install -r requirements.txt pyinstaller
       - run: python build.py
+
+      # a copy of the installer for 1 day only (it is published as a release below anyway)
       - uses: actions/upload-artifact@v4
+        continue-on-error: true
         with:
           name: DAPDFReader-Setup
           path: installer_output/DAPDFReader-Setup.exe
+          retention-days: 1
 
-      # Automatic update: when the version in util.py is new, publish the installer as a release
-      # in the public releases repository. The installed programs find it and update themselves.
       - name: Publish update
         if: github.ref == 'refs/heads/main'
         shell: pwsh
