@@ -238,7 +238,7 @@ class MainWindow(QMainWindow):
         a("redo", "Redo", "redo", lambda: self.cur() and self.cur().redo_step(), "Ctrl+Y")
         a("find", "Find", "find", self.focus_find, "Ctrl+F")
         a("copy", "Copy", "copy", self.copy_text)
-        a("edit_text", "Edit text", "edit_text", self.edit_text, None, tip="Select text, then change it")
+        a("edit_text", "Edit text", "edit_text", self.edit_text, None, tip="Click on any text to change it right there (or select text first)")
         a("add_text", "Add text", "add_text", lambda: self.tool("text"), None, tip="Click on the page to type new text")
         self.A["add_text"].setCheckable(True)
         a("delete_text", "Delete text", "erase", self.delete_text, None, tip="Remove the selected text")
@@ -305,14 +305,14 @@ class MainWindow(QMainWindow):
         self.zoom_actions_need = ["zoom_in", "zoom_out", "fit_width", "fit_page", "actual"]
 
         self.needs_doc = ["save", "saveas", "savecopy", "print", "word", "images", "text_extract", "props", "split",
-                          "close", "find", "add_text", "insert_image", "del_pages", "ins_blank", "ins_pdf", "rot_l",
+                          "close", "find", "add_text", "edit_text", "insert_image", "del_pages", "ins_blank", "ins_pdf", "rot_l",
                           "rot_r", "extract", "up", "down", "signature", "date_stamp", "ratio", "markups_csv", "snap",
                           "zoom_in", "zoom_out", "fit_width", "fit_page", "actual", "view_l", "view_r", "night",
                           "first", "prev", "next", "last", "show_nav", "show_bm", "show_layers", "show_hist",
                           "show_mk", "table", "count_legend", "obj_size", "obj_rot_l", "obj_rot_r", "obj_flip", "obj_front",
                           "obj_opacity", "obj_edit", "obj_delete", "print_page", "print_view", "print_scale", "print_poster", "print_nup", "print_pdf",
                           "compare"] + ["t_" + t for t in TOOLS]
-        self.needs_sel = ["edit_text", "delete_text", "redact", "highlight", "underline", "strike", "hlnote", "copy", "translate"]
+        self.needs_sel = ["delete_text", "redact", "highlight", "underline", "strike", "hlnote", "copy", "translate"]
 
     # ------------------------------------------------------------------
     # ribbon
@@ -1012,9 +1012,11 @@ class MainWindow(QMainWindow):
     def highlight_note(self):
         v = self.need()
         if v and v.has_selection():
-            d = dialogs.TextDialog(self, "Note for the highlight", "", note=True)
-            if d.exec() == QDialog.Accepted:
-                v.annotate_selection("highlight", d.values()["text"])
+            idx = v.sel[0]
+            v.annotate_selection("highlight")
+            xs = [a.xref for a in v.doc[idx].annots()]
+            if xs:
+                v.open_note(idx, xs[-1])
 
     def copy_text(self):
         v = self.cur()
@@ -1022,11 +1024,15 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Copied.", 2000)
 
     def edit_text(self):
+        """With text selected: change it right there. Without: click any text line to change it."""
         v = self.need()
-        if not v or not v.has_selection():
-            self.statusBar().showMessage("Select the text you want to change (drag over it, or double-click a word).", 4000)
+        if not v:
             return
-        v.begin_inline_edit()
+        if v.has_selection():
+            v.begin_inline_edit()
+            return
+        v.set_tool("textedit")
+        self.statusBar().showMessage("Click on the text you want to change. Esc to stop.", 8000)
 
     def delete_text(self):
         v = self.need()

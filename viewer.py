@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (QApplication, QInputDialog, QLineEdit, QScrollAre
 
 import engineering as eng
 from fontfiles import find_font_file, guess_family
-from inline import InlineEditor
+from inline import InlineEditor, NotePopup
 import vectors
 from brand import DARK, LIGHT
 from util import APP_NAME, convert_digits, is_rtl
@@ -626,12 +626,14 @@ class Viewer(QScrollArea):
             return Qt.OpenHandCursor
         if self.tool == "objects":
             return Qt.ArrowCursor
+        if self.tool == "textedit":
+            return Qt.IBeamCursor
         if self.tool:
             return Qt.CrossCursor
         return Qt.IBeamCursor
 
     def set_tool(self, tool):
-        if self.inline:
+        if self.inline or getattr(self, "note_popup", None):
             self.close_inline(True)
         tool = tool or None
         if tool == "select":
@@ -678,7 +680,7 @@ class Viewer(QScrollArea):
 
     # -- mouse routing ---------------------------------------------------
     def tool_press(self, idx, pt, e):
-        if self.inline:
+        if self.inline or getattr(self, "note_popup", None):
             self.close_inline(True)
         t = self.tool
         if t is None:
@@ -716,7 +718,7 @@ class Viewer(QScrollArea):
             if dragged:
                 self.sel_extend(idx, pt)
             elif not (e.buttons() & Qt.LeftButton):
-                on_text = self.word_at(idx, pt, tol=2.0) is not None
+                on_text = self.on_text(idx, pt)
                 self.pages[idx].setCursor(Qt.IBeamCursor if on_text else Qt.ArrowCursor)
             return
         if t == "objects":
@@ -764,10 +766,16 @@ class Viewer(QScrollArea):
         if t == "objects":
             self.obj_release(idx, pt, e, dragged)
             return
+        if t == "textedit":
+            if self.select_line_at(idx, pt):
+                self.begin_inline_edit()
+            else:
+                self.message.emit("Click on the text you want to change.")
+            return
         if t in CLICK_TOOLS:
             self.set_tool(None)
             if t == "note":
-                self.requestNote.emit(idx, pt)
+                self.open_note_new(idx, pt)
             else:
                 self.begin_inline_add(idx, pt)
             return
@@ -819,7 +827,7 @@ class Viewer(QScrollArea):
             self.finish_poly()
         elif self.tool is None:
             self.select_word_at(idx, pt)
-            self._dbl_time, self._dbl_page = time.time(), idx
+            self._dbl_time, self._dbl_page, self._dbl_pt = time.time(), idx, QPointF(pt)
         elif self.tool == "objects":
             one = self._single(idx)
             if one and one[0] == "table":
@@ -834,23 +842,31 @@ class Viewer(QScrollArea):
         return None
 
     def select_word_at(self, idx, pt):
-        n = self.word_at(idx, pt)
-        if n is None:
+        """Double-click: the word under the mouse (letters between spaces)."""
+        ch = self.chars(idx)
+        i = self.char_at(idx, pt)
+        if i is None:
             return False
-        self.sel = (idx, n, n)
-        self.sel_set = None
-        self._anchor_word = (idx, n)
-        self.pages[idx].update()
-        self.selectionChanged.emit()
+        line = ch[i][5]
+        a = b = i
+        while a > 0 and ch[a - 1][5] == line and not ch[a - 1][4].isspace():
+            a -= 1
+        while b + 1 < len(ch) and ch[b + 1][5] == line and not ch[b + 1][4].isspace():
+            b += 1
+        self._set_sel(idx, a, b + 1)
         return True
 
     def select_all_page(self, idx):
-        ws = self.words(idx)
-        if ws:
-            self.sel_set = None
-            self.sel = (idx, 0, len(ws) - 1)
-            self.pages[idx].update()
-            self.selectionChanged.emit()
+        if self.chars(idx):
+            self._set_sel(idx, 0, len(self.chars(idx)))
+
+    def _set_sel(self, idx, a, b):
+        """Select the letters a .. b-1 (reading order)."""
+        self.sel = (idx, a, b)
+        self.sel_set = None
+        self._anchor_pos = (idx, a)
+        self.pages[idx].update()
+        self.selectionChanged.emit()
 
     def keyPressEvent(self, e):
         if self.tool == "objects" and e.key() in (Qt.Key_Delete, Qt.Key_Backspace) and self.osel:
@@ -914,7 +930,7 @@ class Viewer(QScrollArea):
         self.clear_selection()
         xref = self.annot_at(idx, pt)
         if xref:
-            self.requestAnnot.emit(idx, xref)
+            self.open_note(idx, xref)
 
     # ------------------------------------------------------------------
     # overlay painting (selection, search hits, drafts, snap marker)
@@ -931,8 +947,10 @@ class Viewer(QScrollArea):
             p.setBrush(QColor(51, 144, 255, 25))
             p.drawRect(QRectF(QPointF(x0 * z, y0 * z), QPointF(x1 * z, y1 * z)).normalized())
             p.setBrush(Qt.NoBrush)
-        for w in self.selected_words(idx):
-            p.fillRect(QRectF(w[0] * z, w[1] * z, (w[2] - w[0]) * z, (w[3] - w[1]) * z), QColor(*theme["select"]))
+        if self.sel and self.sel[0] == idx:
+            col = QColor(*theme["select"])
+            for r in self.selection_rects(view=True)[1]:
+                p.fillRect(QRectF(r.x0 * z, r.y0 * z, r.width * z, r.height * z), col)
         p.setRenderHint(QPainter.Antialiasing)
         d = self.draft
         if d and d["page"] == idx:
@@ -1065,46 +1083,133 @@ class Viewer(QScrollArea):
             self.words_cache[key] = out
         return self.words_cache[key]
 
-    def _nearest(self, idx, pt):
-        best, best_d = None, 1e18
-        for n, w in enumerate(self.words(idx)):
-            dx = max(w[0] - pt.x(), 0, pt.x() - w[2])
-            dy = max(w[1] - pt.y(), 0, pt.y() - w[3])
-            d = dx * dx + dy * dy * 4
-            if d < best_d:
-                best, best_d = n, d
+    # -- letters in reading order (what text selection works on) --
+    def chars(self, idx):
+        """[(x0, y0, x1, y1, letter, line number)] in reading order, screen orientation."""
+        key = ("c", idx, self.rot)
+        if key not in self.words_cache:
+            pg = self.doc[idx]
+            rm = pg.rotation_matrix
+            out, lines = [], []
+            try:
+                d = pg.get_text("rawdict", flags=pymupdf.TEXT_PRESERVE_WHITESPACE | pymupdf.TEXT_PRESERVE_LIGATURES)
+            except Exception:
+                d = {"blocks": []}
+            for b in d.get("blocks", []):
+                if b.get("type", 0) != 0:
+                    continue
+                for ln in b.get("lines", []):
+                    start = len(out)
+                    for sp in ln.get("spans", []):
+                        for c in sp.get("chars", []):
+                            r = (pymupdf.Rect(c["bbox"]) * rm).normalize()
+                            if r.is_empty and not c["c"].isspace():
+                                r = pymupdf.Rect(r.x0, r.y0, r.x0 + 0.5, r.y1)
+                            out.append((r.x0, r.y0, r.x1, r.y1, c["c"], len(lines)))
+                    if len(out) > start:
+                        lr = pymupdf.Rect(out[start][:4])
+                        for c in out[start + 1:]:
+                            lr |= pymupdf.Rect(c[:4])
+                        ltr = out[-1][0] >= out[start][0]       # letters run left→right?
+                        lines.append((lr, start, len(out) - 1, ltr))
+            self.words_cache[key] = out
+            self.words_cache[("l", idx, self.rot)] = lines
+        return self.words_cache[key]
+
+    def text_lines(self, idx):
+        self.chars(idx)
+        return self.words_cache[("l", idx, self.rot)]
+
+    def _line_at(self, idx, x, y, strict=False, prefer=None):
+        """The text line under / nearest to the point (None when strict and not on text)."""
+        best, bd = None, 1e18
+        for n, (r, a, b, ltr) in enumerate(self.text_lines(idx)):
+            pad = max(2.0, r.height * 0.25)
+            dy = 0 if r.y0 - pad <= y <= r.y1 + pad else min(abs(y - r.y0), abs(y - r.y1))
+            dx = 0 if r.x0 <= x <= r.x1 else min(abs(x - r.x0), abs(x - r.x1))
+            if strict and (dy > 0 or dx > 12):
+                continue
+            if prefer is not None and r.x0 < prefer.x1 and r.x1 > prefer.x0:
+                dx *= 0.3                     # while dragging, stay in the column where the selection started
+            # the line the mouse is vertically in wins; between two lines, the nearer centre wins
+            d = dy * 1000 + dx + 4 * abs(y - (r.y0 + r.y1) / 2)
+            if d < bd:
+                best, bd = n, d
         return best
+
+    def pos_at(self, idx, pt, strict=False, prefer=None):
+        """Position between letters (0 .. number of letters) for a mouse point."""
+        n = self._line_at(idx, pt.x(), pt.y(), strict, prefer)
+        if n is None:
+            return None
+        r, a, b, ltr = self.text_lines(idx)[n]
+        ch = self.chars(idx)
+        x = pt.x()
+        for i in range(a, b + 1):
+            cx = (ch[i][0] + ch[i][2]) / 2
+            if (ltr and x < cx) or (not ltr and x > cx):
+                return i
+        return b + 1
+
+    def char_at(self, idx, pt):
+        p = self.pos_at(idx, pt, strict=True)
+        if p is None:
+            return None
+        ch = self.chars(idx)
+        n = self._line_at(idx, pt.x(), pt.y(), True)
+        r, a, b, ltr = self.text_lines(idx)[n]
+        return max(a, min(b, p if p <= b else b))
+
+    def on_text(self, idx, pt):
+        return self._line_at(idx, pt.x(), pt.y(), strict=True) is not None
+
+    def _sel_indices(self, idx):
+        if not self.sel or self.sel[0] != idx or idx >= len(self.pages):
+            return []
+        if getattr(self, "sel_set", None):
+            return sorted(self.sel_set)
+        a, b = sorted(self.sel[1:3])
+        return list(range(a, min(b, len(self.chars(idx)))))
 
     def clear_selection(self):
         old = self.sel
         self.sel = None
         self.sel_set = None
         self._sel_box = None
-        self._anchor_word = None
+        self._anchor_pos = None
         if old and old[0] < len(self.pages):
             self.pages[old[0]].update()
         self.selectionChanged.emit()
 
     def sel_begin(self, idx, pt, e=None):
-        """Press with the Select tool. On text: select text in reading order. Shift: extend.
-        Away from text: drag a box to select the words inside it. Triple-click: the whole line."""
+        """Press with the Select tool. On text: select letters from here to where the mouse goes (like a
+        word processor). Shift+click: extend. Away from text: drag a box. Double-click = word, triple = line."""
         self.setFocus()
         now = time.time()
-        if e is not None and (e.modifiers() & Qt.ShiftModifier) and self._anchor_word and self._anchor_word[0] == idx:
-            self.sel_extend(idx, pt)
+        anc = getattr(self, "_anchor_pos", None)
+        if e is not None and (e.modifiers() & Qt.ShiftModifier) and anc and anc[0] == idx:
+            p = self.pos_at(idx, pt)
+            if p is not None:
+                self.sel = (idx, anc[1], p)
+                self.sel_set = None
+                self.pages[idx].update()
+                self.selectionChanged.emit()
+            self._no_drag = False
             return
-        if now - getattr(self, "_dbl_time", 0) < 0.45 and getattr(self, "_dbl_page", -1) == idx:
+        dp = getattr(self, "_dbl_pt", None)
+        if now - getattr(self, "_dbl_time", 0) < 0.45 and getattr(self, "_dbl_page", -1) == idx and dp is not None \
+                and abs(dp.x() - pt.x()) + abs(dp.y() - pt.y()) < 8 / self.zoom:
             self.select_line_at(idx, pt)
             self._dbl_time = 0
             self._no_drag = True
             return
         self._no_drag = False
         self.clear_selection()
-        near = self.word_at(idx, pt, tol=6.0)
-        if near is not None:
-            self._anchor_word = (idx, near)
+        if self.on_text(idx, pt):
+            self._anchor_pos = (idx, self.pos_at(idx, pt))
+            n = self._line_at(idx, pt.x(), pt.y(), True)
+            self._anchor_line = self.text_lines(idx)[n][0] if n is not None else None
         else:
-            self._anchor_word = None
             self._sel_box = (idx, pt.x(), pt.y(), pt.x(), pt.y())
 
     def sel_extend(self, idx, pt):
@@ -1114,19 +1219,20 @@ class Viewer(QScrollArea):
             _, x0, y0, _, _ = self._sel_box
             self._sel_box = (idx, x0, y0, pt.x(), pt.y())
             r = pymupdf.Rect(x0, y0, pt.x(), pt.y()).normalize()
-            hits = [n for n, w in enumerate(self.words(idx)) if pymupdf.Rect(w[:4]).intersects(r)]
+            hits = {n for n, c in enumerate(self.chars(idx)) if pymupdf.Rect(c[:4]).intersects(r)}
             if hits:
-                self.sel = (idx, min(hits), max(hits))
-                self.sel_set = set(hits)
+                self.sel = (idx, min(hits), max(hits) + 1)
+                self.sel_set = hits
             else:
                 self.sel, self.sel_set = None, None
             self.pages[idx].update()
             self.selectionChanged.emit()
             return
-        if self._anchor_word and self._anchor_word[0] == idx:
-            n = self._nearest(idx, pt)
-            if n is not None:
-                self.sel = (idx, self._anchor_word[1], n)
+        anc = getattr(self, "_anchor_pos", None)
+        if anc and anc[0] == idx:
+            p = self.pos_at(idx, pt, prefer=getattr(self, "_anchor_line", None))
+            if p is not None and (not self.sel or self.sel[2] != p):
+                self.sel = (idx, anc[1], p)
                 self.sel_set = None
                 self.pages[idx].update()
                 self.selectionChanged.emit()
@@ -1137,42 +1243,37 @@ class Viewer(QScrollArea):
             self.pages[idx].update()
 
     def select_line_at(self, idx, pt):
-        n = self.word_at(idx, pt, tol=4.0)
+        n = self._line_at(idx, pt.x(), pt.y(), strict=True)
         if n is None:
             return False
-        ws = self.words(idx)
-        key = (ws[n][5], ws[n][6])
-        hits = [k for k, w in enumerate(ws) if (w[5], w[6]) == key]
-        self.sel = (idx, min(hits), max(hits))
-        self.sel_set = set(hits)
-        self._anchor_word = (idx, min(hits))
-        self.pages[idx].update()
-        self.selectionChanged.emit()
+        r, a, b, ltr = self.text_lines(idx)[n]
+        self._set_sel(idx, a, b + 1)
         return True
 
     def has_selection(self):
-        return bool(self.sel and self.selected_words(self.sel[0]))
+        if not self.sel:
+            return False
+        ch = self.chars(self.sel[0])
+        return any(not ch[i][4].isspace() for i in self._sel_indices(self.sel[0]))
 
     def selected_words(self, idx):
-        if not self.sel or self.sel[0] != idx or idx >= len(self.pages):
-            return []
-        if getattr(self, "sel_set", None):
-            ws = self.words(idx)
-            return [ws[k] for k in sorted(self.sel_set) if k < len(ws)]
-        lo, hi = sorted(self.sel[1:3])
-        return self.words(idx)[lo:hi + 1]
+        """Words touched by the selection (used to find neighbours when editing)."""
+        rects = self.selection_rects(view=True)[1] if self.sel and self.sel[0] == idx else []
+        return [w for w in self.words(idx) if any(pymupdf.Rect(w[:4]).intersects(r) for r in rects)]
 
     def selected_text(self):
         if not self.sel:
             return ""
-        lines, last = [], None
-        for w in self.selected_words(self.sel[0]):
-            key = (w[5], w[6])
-            if key != last:
-                lines.append([])
-                last = key
-            lines[-1].append(w[4])
-        return "\n".join(" ".join(l) for l in lines)
+        idx = self.sel[0]
+        ch = self.chars(idx)
+        out, last = [], None
+        for i in self._sel_indices(idx):
+            c = ch[i]
+            if last is not None and c[5] != last:
+                out.append("\n")
+            out.append(c[4])
+            last = c[5]
+        return "\n".join(l.strip() for l in "".join(out).split("\n")).strip()
 
     def copy_selection(self):
         t = self.selected_text()
@@ -1181,22 +1282,22 @@ class Viewer(QScrollArea):
         return bool(t)
 
     def selection_rects(self, view=False):
-        """Selected words merged per text line. `view` gives screen orientation, otherwise
+        """Selected letters merged per text line. `view` gives screen orientation, otherwise
         the page's real (unrotated) coordinates that annotations need."""
         idx = self.sel[0]
         dm = self.doc[idx].derotation_matrix
+        ch = self.chars(idx)
         lines = {}
-        for w in self.selected_words(idx):
-            r = pymupdf.Rect(w[:4])
-            if not view:
-                r = r * dm
-            k = (w[5], w[6])
-            if k in lines:
-                o = lines[k]
-                lines[k] = pymupdf.Rect(min(o.x0, r.x0), min(o.y0, r.y0), max(o.x1, r.x1), max(o.y1, r.y1))
-            else:
-                lines[k] = r
-        return idx, list(lines.values())
+        for i in self._sel_indices(idx):
+            c = ch[i]
+            if c[4].isspace() and c[5] not in lines:
+                continue                      # no leading spaces
+            r = pymupdf.Rect(c[:4])
+            lines[c[5]] = (lines[c[5]] | r) if c[5] in lines else r
+        out = []
+        for r in lines.values():
+            out.append((r * dm).normalize() if not view else r)
+        return idx, out
 
     # ------------------------------------------------------------------
     # scale and measurements
@@ -1323,7 +1424,8 @@ class Viewer(QScrollArea):
 
     def set_annot_content(self, idx, xref, text):
         def fn(doc):
-            a = self._find_annot(doc[idx], xref)
+            pg = doc[idx]
+            a = self._find_annot(pg, xref)
             if a:
                 a.set_info(content=text)
                 a.update()
@@ -1573,9 +1675,10 @@ class Viewer(QScrollArea):
         rtl = is_rtl(new_text)
         # nearest neighbouring word on the same line: never write over it
         ws = self.words(idx)
-        lo, hi = sorted(self.sel[1:])
         limit = None
-        for w in ws[:lo] + ws[hi + 1:]:
+        for w in ws:
+            if any(pymupdf.Rect(w[:4]).intersects(r) for r in view_rects):
+                continue
             if w[3] <= union.y0 + 1 or w[1] >= union.y1 - 1:
                 continue
             if not rtl and w[0] >= union.x1 - 0.5:
@@ -1717,7 +1820,46 @@ class Viewer(QScrollArea):
         self.inline.sel_set = self.sel_set
         return True
 
+    # -- notes written right on the page --
+    def open_note(self, idx, xref):
+        self.close_inline(True)
+        pg = self.doc[idx]
+        a = self._find_annot(pg, xref)
+        if not a:
+            return
+        subj = a.info.get("subject", "")
+        if subj.startswith((LABEL_TAG + "|", MEASURE_TAG + "|", COUNT_TAG + "|")):
+            self.message.emit(a.info.get("content", ""))
+            return
+        r = (a.rect * pg.rotation_matrix).normalize()
+        title = {pymupdf.PDF_ANNOT_FREE_TEXT: "Text box", pymupdf.PDF_ANNOT_TEXT: "Note"}.get(a.type[0], "Comment")
+        self.note_popup = NotePopup(self, idx, r, a.info.get("content", ""), xref, title)
+
+    def open_note_new(self, idx, pt):
+        self.close_inline(True)
+        r = pymupdf.Rect(pt.x(), pt.y(), pt.x() + 18, pt.y() + 18)
+        self.note_popup = NotePopup(self, idx, r, "", None, "New note")
+        self.note_popup.new_at = pt
+
+    def close_note(self, commit=True):
+        n = getattr(self, "note_popup", None)
+        if n is None:
+            return
+        self.note_popup = None
+        text, idx, xref = n.text(), n.idx, n.xref
+        changed = text != (n.orig or "").strip()
+        n.hide()
+        n.deleteLater()
+        if not commit:
+            return
+        if xref is None:
+            if text:
+                self.add_note(idx, n.new_at, text)
+        elif changed:
+            self.set_annot_content(idx, xref, text)
+
     def close_inline(self, commit=False):
+        self.close_note(commit)
         e = self.inline
         if e is None:
             return
@@ -1742,6 +1884,9 @@ class Viewer(QScrollArea):
         text = text.rstrip()
         if not text.strip():
             return
+        if e.mode == "edit" and not e.moved and text.strip() == (e.orig_text or "").strip() and \
+                all(style.get(k) == e.orig_style.get(k) for k in ("size", "color", "bold", "italic", "font", "dir", "align")):
+            return                                   # nothing was changed: leave the page as it is
         if e.mode == "edit":
             self.sel = e.sel
             self.sel_set = getattr(e, "sel_set", None)

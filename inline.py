@@ -76,6 +76,8 @@ class InlineEditor(QFrame):
         self.style = dict(style)
         self.fill = fill or (1, 1, 1)
         self.sel = None
+        self.orig_text = text
+        self.orig_style = dict(style)
         self.moved = False                     # the user placed / resized the box by hand
         self.setObjectName("inline")
         lay = QVBoxLayout(self)
@@ -356,3 +358,80 @@ class InlineEditor(QFrame):
         from util import convert_digits
         text = convert_digits(self.edit.toPlainText(), self.style.get("digits", "auto"))
         self.viewer.inline_apply(self, text, dict(self.style), self.geometry_pt())
+
+
+class NotePopup(QFrame):
+    """Write / change a note right on the page – no dialog. Ctrl+Enter or ✓ saves, Esc closes."""
+
+    def __init__(self, viewer, idx, anchor_view, text="", xref=None, title="Note"):
+        super().__init__(viewer.pages[idx])
+        self.viewer, self.idx, self.xref, self.anchor = viewer, idx, xref, anchor_view
+        self.orig = text
+        self.setObjectName("notePopup")
+        self.setStyleSheet("QFrame#notePopup { background: #FFF8C4; border: 1px solid #C9B44A; border-radius: 6px; }"
+                           "QPlainTextEdit { background: #FFFDE8; border: none; color: #222; }"
+                           "QToolButton { border: none; padding: 2px 6px; color: #333; }"
+                           "QToolButton:hover { background: #F2E48A; border-radius: 4px; }")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(6, 4, 6, 6)
+        lay.setSpacing(2)
+        top = QHBoxLayout()
+        lab = QLabel(title)
+        lab.setStyleSheet("font-weight:600; color:#6B5A00;")
+        top.addWidget(lab)
+        top.addStretch()
+        for text_, tip, fn in (("✓", "Save (Ctrl+Enter)", lambda: viewer.close_note(True)),
+                               ("🗑", "Delete this note", self._delete),
+                               ("✕", "Close without saving (Esc)", lambda: viewer.close_note(False))):
+            b = QToolButton()
+            b.setText(text_)
+            b.setToolTip(tip)
+            b.clicked.connect(fn)
+            if text_ == "🗑" and xref is None:
+                b.hide()
+            top.addWidget(b)
+        lay.addLayout(top)
+        self.edit = QPlainTextEdit(text)
+        self.edit.setMinimumSize(230, 90)
+        lay.addWidget(self.edit)
+        QShortcut(QKeySequence("Ctrl+Return"), self, activated=lambda: viewer.close_note(True))
+        QShortcut(QKeySequence("Ctrl+Enter"), self, activated=lambda: viewer.close_note(True))
+        QShortcut(QKeySequence("Escape"), self, activated=lambda: viewer.close_note(False))
+        self.edit.textChanged.connect(self._dir)
+        self._dir()
+        self.adjustSize()
+        self.reposition()
+        self.show()
+        self.raise_()
+        self.edit.setFocus()
+        from PySide6.QtGui import QTextCursor
+        self.edit.moveCursor(QTextCursor.End)
+
+    def _dir(self):
+        rtl = is_rtl(self.edit.toPlainText())
+        opt = self.edit.document().defaultTextOption()
+        opt.setTextDirection(Qt.RightToLeft if rtl else Qt.LeftToRight)
+        opt.setAlignment((Qt.AlignRight if rtl else Qt.AlignLeft) | Qt.AlignAbsolute)
+        self.edit.document().setDefaultTextOption(opt)
+
+    def reposition(self):
+        z = self.viewer.zoom
+        page = self.viewer.pages[self.idx]
+        r = self.anchor
+        x = int(r.x1 * z) + 6
+        y = int(r.y0 * z)
+        if x + self.width() > page.width():
+            x = max(0, int(r.x0 * z) - self.width() - 6)
+        y = max(0, min(y, page.height() - self.height()))
+        self.move(x, y)
+
+    def _delete(self):
+        v = self.viewer
+        v.note_popup = None
+        self.hide()
+        self.deleteLater()
+        if self.xref is not None:
+            v.delete_annot(self.idx, self.xref)
+
+    def text(self):
+        return self.edit.toPlainText().strip()
