@@ -11,7 +11,7 @@ import time
 import urllib.request
 
 from PySide6.QtCore import Qt, QThread, Signal
-from PySide6.QtWidgets import (QCheckBox, QDialog, QHBoxLayout, QLabel, QMessageBox, QProgressBar, QPushButton,
+from PySide6.QtWidgets import (QCheckBox, QDialog, QFrame, QHBoxLayout, QLabel, QMessageBox, QProgressBar, QPushButton,
                                QTextBrowser, QVBoxLayout)
 
 from util import APP_NAME, CREDITS, UPDATE_REPO
@@ -183,20 +183,84 @@ class UpdateDialog(QDialog):
         super().reject()
 
 
+class UpdateBar(QFrame):
+    """A coloured bar under the ribbon: 'Version x is available  [Update now] [What's new] [Later]'."""
+
+    def __init__(self, updater):
+        super().__init__()
+        self.up = updater
+        self.info = None
+        self.setObjectName("updateBar")
+        self.setStyleSheet("QFrame#updateBar { background: #FFF4CE; border-bottom: 1px solid #E5C76B; }"
+                           "QLabel { color: #5A4500; }")
+        h = QHBoxLayout(self)
+        h.setContentsMargins(12, 5, 12, 5)
+        self.icon = QLabel("⬆")
+        self.icon.setStyleSheet("font-size:16px; font-weight:700; color:#B07800;")
+        self.text = QLabel("")
+        go = QPushButton("Update now")
+        go.setObjectName("primary")
+        go.clicked.connect(self._go)
+        news = QPushButton("What's new")
+        news.clicked.connect(self._go)
+        later = QPushButton("Later")
+        later.clicked.connect(self.hide)
+        skip = QPushButton("Skip this version")
+        skip.clicked.connect(self._skip)
+        h.addWidget(self.icon)
+        h.addWidget(self.text, 1)
+        for b in (go, news, later, skip):
+            h.addWidget(b)
+        self.hide()
+
+    def show_info(self, info):
+        from i18n import tr
+        self.info = info
+        self.text.setText(tr("A new version is available:") + f"  <b>{APP_NAME} {info['version']}</b>   "
+                          f"({tr('you have')} {current_version()})")
+        self.show()
+
+    def _go(self):
+        if self.info:
+            self.up.open_dialog(self.info)
+
+    def _skip(self):
+        if self.info:
+            self.up.store.set("update_skip", self.info["version"])
+        self.hide()
+        self.up.hide_badge()
+
+
 class Updater:
-    """Glue used by the main window."""
+    """Glue used by the main window: checks at start and every 2 hours; a found update is announced with a bar
+    under the ribbon, a button in the status bar and a Windows notification – without interrupting the work."""
+    INTERVAL_H = 2
 
     def __init__(self, window, store):
+        from PySide6.QtCore import QTimer
         self.win, self.store = window, store
         self.thread = None
+        self.found = None
+        self.tray = None
+        self.bar = UpdateBar(self)
+        self.badge = QPushButton("⬆ Update available")
+        self.badge.setFlat(True)
+        self.badge.setStyleSheet("QPushButton { color: #B07800; font-weight: 600; border: none; padding: 0 8px; }")
+        self.badge.clicked.connect(lambda: self.found and self.open_dialog(self.found))
+        self.badge.hide()
+        self.timer = QTimer(window)
+        self.timer.timeout.connect(lambda: self.check(silent=True, force=True))
+        self.timer.start(self.INTERVAL_H * 3600 * 1000)
 
-    def check(self, silent=False):
+    def check(self, silent=False, force=False):
         if self.thread and self.thread.isRunning():
             return
         if silent:
             if not self.store.get("auto_update", True):
                 return
-            if time.time() - float(self.store.get("update_checked", 0)) < 6 * 3600:
+            if not force and time.time() - float(self.store.get("update_checked", 0)) < 3600:
+                if self.found:
+                    self.announce(self.found)
                 return
         self.thread = CheckThread()
         self.thread.result.connect(lambda info: self._result(info, silent))
@@ -213,15 +277,54 @@ class Updater:
     def _result(self, info, silent):
         self.store.set("update_checked", time.time())
         if not is_newer(info):
+            self.found = None
+            self.hide_badge()
             if not silent:
                 QMessageBox.information(self.win, APP_NAME, f"You have the latest version ({current_version()}).")
             return
-        if silent and self.store.get("update_skip") == info["version"]:
-            return
+        self.found = info
+        if silent:
+            if self.store.get("update_skip") == info["version"]:
+                return
+            self.announce(info)
+        else:
+            self.open_dialog(info)
+
+    def announce(self, info):
+        """Tell about the update without stopping the user."""
+        self.bar.show_info(info)
+        self.badge.setText(f"⬆ Update {info['version']}")
+        self.badge.show()
+        if self.store.get("update_notified") != info["version"]:
+            self.store.set("update_notified", info["version"])
+            self._notify(info)
+
+    def _notify(self, info):
+        try:
+            from PySide6.QtWidgets import QSystemTrayIcon
+            if not QSystemTrayIcon.isSystemTrayAvailable():
+                return
+            if self.tray is None:
+                self.tray = QSystemTrayIcon(self.win.windowIcon(), self.win)
+                self.tray.messageClicked.connect(lambda: self.found and self.open_dialog(self.found))
+            self.tray.show()
+            self.tray.showMessage(APP_NAME, f"Version {info['version']} is available. Click to update.",
+                                  QSystemTrayIcon.Information, 10000)
+        except Exception:
+            pass
+
+    def hide_badge(self):
+        self.badge.hide()
+        self.bar.hide()
+        if self.tray:
+            self.tray.hide()
+
+    def open_dialog(self, info):
         d = UpdateDialog(self.win, info, self.store)
         r = d.exec()
         if r == UpdateDialog.SKIP:
             self.store.set("update_skip", info["version"])
+            self.hide_badge()
         elif r == QDialog.Accepted and d.path:
             self.install(d.path)
 

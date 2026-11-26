@@ -154,7 +154,7 @@ class PageWidget(QWidget):
         if (e.buttons() & Qt.LeftButton) and self._press is not None:
             if not self._dragged and (e.position() - self._press).manhattanLength() > 4:
                 self._dragged = True
-        v.tool_move(self.index, self._pt(e), e, self._dragged)
+        v.tool_move(self.index, self._pt(e), e, self._dragged and bool(e.buttons() & Qt.LeftButton))
 
     def mouseReleaseEvent(self, e):
         v = self.viewer
@@ -165,6 +165,7 @@ class PageWidget(QWidget):
         if e.button() == Qt.LeftButton and self._press is not None:
             v.tool_release(self.index, self._pt(e), e, self._dragged)
         self._press = None
+        self._dragged = False          # the selection must stop following the mouse once the button is up
 
     def mouseDoubleClickEvent(self, e):
         if e.button() == Qt.LeftButton:

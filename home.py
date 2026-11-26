@@ -211,7 +211,8 @@ class HomePage(QWidget):
         self.empty.setAlignment(Qt.AlignCenter)
         lay.addWidget(self.empty)
         from util import CREDITS
-        credit = QLabel(f"{CREDITS['name_en']} · {CREDITS['name_ar']} · {CREDITS['phone']}")
+        credit = QLabel(f"{CREDITS['product']} {CREDITS['version']} · {CREDITS['name_en']} · {CREDITS['name_ar']} · "
+                        f"{CREDITS['phone']} · {CREDITS['copyright']}")
         credit.setObjectName("hint")
         credit.setAlignment(Qt.AlignCenter)
         credit.setTextInteractionFlags(Qt.TextSelectableByMouse)

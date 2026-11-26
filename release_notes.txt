@@ -1,4 +1,3 @@
-- Text selection works letter by letter like a word processor: press on the text and drag; double-click = word, triple-click = line, Shift+click extends, Ctrl+A = whole page
-- Edit text: click on any text line to change it right there (no need to select first)
-- Notes and comments open right on the page for typing – no dialog window; click elsewhere to save
-- Fixed: changing a note could stop with an error
+- Update notice: a yellow bar under the ribbon, a button at the bottom right and a Windows notification when a new version is out (checked at start and every 2 hours)
+- Fixed: the text selection kept changing (and seemed to disappear) after letting go of the mouse button
+- New About window

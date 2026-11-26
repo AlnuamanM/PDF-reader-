@@ -14,23 +14,22 @@ UPDATE_REPO = "AlnuamanM/DA-PDF-Reader-releases"
 
 # Shown once after the program was updated to this version.
 WHATS_NEW = [
-    "Text selection works letter by letter like a word processor: press on the text and drag; double-click = word, triple-click = line, Shift+click extends, Ctrl+A = whole page",
-    "Edit text: click on any text line to change it right there (no need to select first)",
-    "Notes and comments open right on the page for typing – no dialog window; click elsewhere to save",
-    "Fixed: changing a note could stop with an error",
+    "Update notice: a yellow bar under the ribbon, a button at the bottom right and a Windows notification when a new version is out (checked at start and every 2 hours)",
+    "Fixed: the text selection kept changing (and seemed to disappear) after letting go of the mouse button",
 ]
 
 # Shown in Help > About and on the home page. Edit these lines to change the credits.
 CREDITS = {
-    "version": "3.10",
-    "name_en": "Architect Al-Nu'man Munther",
+    "product": "D&A PDF Reader",
+    "version": "3.11",
+    "name_en": "Al-Nu’man Munther",
     "name_ar": "المهندس المعماري النعمان منذر",
-    "title_en": "Engineer &amp; Project Manager",
-    "title_ar": "مهندس ومدير مشاريع",
+    "title_en": "Architect | Project Manager | Software Developer",
+    "title_ar": "مهندس معماري | مدير مشاريع | مطور برمجيات",
     "place_en": "Basra, Iraq",
-    "place_ar": "البصرة، العراق",
     "phone": "+964 7851990339",
-    "extra": [],          # more lines, e.g. ["name@example.com", "www.example.com"]
+    "copyright": "© 2026 D&A. All Rights Reserved.",
+    "about": "D&A PDF Reader is a software application developed by D&A for viewing and managing PDF documents.",
 }
 
 

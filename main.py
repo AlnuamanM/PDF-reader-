@@ -114,6 +114,8 @@ class MainWindow(QMainWindow):
 
         import updater
         self.updater = updater.Updater(self, store)
+        lay.insertWidget(lay.indexOf(self.text_host), self.updater.bar)
+        self.statusBar().addPermanentWidget(self.updater.badge)
         self._build_actions()
         self._build_ribbon()
         self.apply_theme()

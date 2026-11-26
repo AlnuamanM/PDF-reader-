@@ -969,34 +969,42 @@ class TranslateDialog(QDialog):
 class AboutDialog(QDialog):
     def __init__(self, parent, logo):
         super().__init__(parent)
-        from util import CREDITS
+        from util import CREDITS as C
         from brand import hidpi_pixmap
-        self.setWindowTitle("About " + APP_NAME)
-        self.setMinimumWidth(460)
+        self.setWindowTitle("About " + C["product"])
+        self.setMinimumWidth(480)
         lay = QVBoxLayout(self)
-        lay.setSpacing(8)
+        lay.setSpacing(6)
+        lay.setContentsMargins(28, 22, 28, 16)
         pic = QLabel()
         pic.setPixmap(hidpi_pixmap(logo, 70))
         pic.setAlignment(Qt.AlignCenter)
         lay.addWidget(pic)
-        t = QLabel(f"<h2 style='margin:0'>{APP_NAME}</h2><div>Version {CREDITS['version']}</div>")
-        t.setAlignment(Qt.AlignCenter)
-        lay.addWidget(t)
-        c = QLabel(
-            f"<div align='center'><p><b>Designed and developed by</b><br>"
-            f"<span style='font-size:15pt'>{CREDITS['name_en']}</span><br>"
-            f"<span style='font-size:15pt'>{CREDITS['name_ar']}</span></p>"
-            f"<p>{CREDITS['title_en']}<br>{CREDITS['title_ar']}<br>{CREDITS['place_en']} — {CREDITS['place_ar']}</p>"
-            f"<p><b>Contact:</b> <span dir='ltr'>{CREDITS['phone']}</span>"
-            + "".join(f"<br>{x}" for x in CREDITS.get("extra", [])) + "</p></div>")
+        esc = lambda t: t.replace("&", "&amp;").replace("<", "&lt;")
+        html_ = (
+            f"<div align='center'>"
+            f"<div style='font-size:18pt; font-weight:700'>{esc(C['product'])}</div>"
+            f"<div style='color:#777'>Version {esc(C['version'])}</div>"
+            f"<p style='margin-top:14px; margin-bottom:2px; color:#777'>Developed &amp; Designed by</p>"
+            f"<div style='font-size:14pt; font-weight:600'>{esc(C['name_en'])}</div>"
+            f"<div>{esc(C['title_en'])}</div>"
+            f"<div dir='rtl' style='font-size:13pt; font-weight:600; margin-top:8px'>{esc(C['name_ar'])}</div>"
+            f"<div dir='rtl'>{esc(C['title_ar'])}</div>"
+            f"<p style='margin-top:12px'>{esc(C['place_en'])}<br>"
+            f"Contact: <span dir='ltr'>{esc(C['phone'])}</span></p>"
+            f"<p style='margin-top:12px; color:#777'>{esc(C['copyright'])}<br>"
+            f"<span style='font-size:9pt'>{esc(C['about'])}</span></p>"
+            f"</div>")
+        c = QLabel(html_)
+        c.setWordWrap(True)
         c.setTextInteractionFlags(Qt.TextSelectableByMouse)
         c.setAlignment(Qt.AlignCenter)
+        c.setLayoutDirection(Qt.LeftToRight)
         lay.addWidget(c)
         bb = QDialogButtonBox(QDialogButtonBox.Close)
         bb.rejected.connect(self.reject)
         bb.button(QDialogButtonBox.Close).clicked.connect(self.accept)
         lay.addWidget(bb)
-
 
 
 # --------------------------------------------------------------------------
