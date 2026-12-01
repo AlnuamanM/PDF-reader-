@@ -14,18 +14,19 @@ UPDATE_REPO = "AlnuamanM/DA-PDF-Reader-releases"
 
 # Shown once after the program was updated to this version.
 WHATS_NEW = [
-    "Select objects: every object on the page gets a light dotted frame, so you see what can be picked (text, pictures, tables, markups, lines)",
-    "A small bar appears over the selection: Move, Edit, Turn, All, Delete and more",
-    "Select all with Ctrl+A or a box drawn with the mouse; move everything together",
-    "Smoother moving: the objects themselves follow the mouse; arrow keys nudge (Shift = 10×)",
-    "Text paragraphs can be moved and deleted; they keep their own font when possible",
-    "Edit text straight on the page: double-click a paragraph and type in the dashed box (the Aa button shows the font bar)",
+    "Pictures: side handles stretch one direction; corner handles keep the proportions (Shift = free)",
+    "Turn a picture or table to any angle with the round handle above it (Shift = 15° steps)",
+    "The size in mm shows next to the picture while resizing",
+    "Ctrl+V pastes a copied picture (screenshot, Word, AutoCAD, a file) straight onto the page; Ctrl+C copies a selected picture",
+    "Drag picture files from Windows onto a page to put them exactly there",
+    "Right-click a picture: fit page width, fit whole page, centre on page",
+    "Fixed: moving or turning objects could, rarely, damage the page",
 ]
 
 # Shown in Help > About and on the home page. Edit these lines to change the credits.
 CREDITS = {
     "product": "D&A PDF Reader",
-    "version": "3.12",
+    "version": "3.13",
     "name_en": "Al-Nu’man Munther",
     "name_ar": "المهندس المعماري النعمان منذر",
     "title_en": "Architect | Project Manager | Software Developer",

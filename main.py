@@ -246,6 +246,8 @@ class MainWindow(QMainWindow):
         a("delete_text", "Delete text", "erase", self.delete_text, None, tip="Remove the selected text")
         a("redact", "Redact", "redact", self.redact, None, tip="Black out selected text permanently")
         a("insert_image", "Picture", "image", self.add_image, tip="Insert a picture (photo, logo, drawing). Then move / resize it freely")
+        a("paste_image", "Paste picture", "paste_image", self.paste_picture, "Ctrl+V",
+          tip="Put a copied picture on the page (screenshot, from Word, AutoCAD, a file…) – Ctrl+V")
         # annotate
         a("highlight", "Highlight", "highlight", lambda: self.annotate("highlight"))
         a("underline", "Underline", "underline", lambda: self.annotate("underline"))
@@ -350,7 +352,7 @@ class MainWindow(QMainWindow):
         t.group("History", A["show_hist"], (A["undo"], A["redo"]))
 
         t = r.add("Insert")
-        t.group("Insert", A["insert_image"], A["table"], A["t_note"], (A["ins_blank"], A["ins_pdf"]))
+        t.group("Insert", A["insert_image"], A["paste_image"], A["table"], A["t_note"], (A["ins_blank"], A["ins_pdf"]))
         t.group("Sign & stamp", A["signature"], (A["date_stamp"],))
         t.group("Stamp settings", self._stamp_widget())
 
@@ -657,7 +659,21 @@ class MainWindow(QMainWindow):
             elif p.lower().endswith((".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".gif", ".webp")):
                 imgs.append(p)
         if imgs:
-            self.images_to_pdf(imgs)
+            v = self.cur()
+            hit = None
+            if v is not None and v.pages:
+                gp = self.mapToGlobal(e.position().toPoint())
+                for w in v.pages:
+                    q = w.mapFromGlobal(gp)
+                    if w.isVisible() and w.rect().contains(q):
+                        hit = (w.index, q.x() / v.zoom, q.y() / v.zoom)
+                        break
+            if hit:          # dropped on a page: the pictures go right there
+                from PySide6.QtGui import QImage
+                for n, f in enumerate(imgs):
+                    v.place_picture(QImage(f), hit[0], (hit[1] + 15 * n, hit[2] + 15 * n))
+            else:
+                self.images_to_pdf(imgs)
 
     # ------------------------------------------------------------------
     # viewer events
@@ -1126,6 +1142,11 @@ class MainWindow(QMainWindow):
                 return
             v.begin_place_image(dialogs.png_bytes(img), img.width() / img.height(), repeat=False, kind="picture")
 
+    def paste_picture(self):
+        v = self.need()
+        if v and not v.paste_picture():
+            self.statusBar().showMessage(tr("There is no picture on the clipboard."), 5000)
+
     def stamp_library(self):
         v = self.need()
         if not v:
@@ -1200,6 +1221,11 @@ class MainWindow(QMainWindow):
                 if one[0] == "table":
                     acts[m.addAction(tr("Edit table"))] = ("cmd", "edit")
                 if one[0] in ("image", "table"):
+                    acts[m.addAction(tr("Fit page width"))] = ("fit", one, "width")
+                    acts[m.addAction(tr("Fit whole page"))] = ("fit", one, "page")
+                    acts[m.addAction(tr("Centre on page"))] = ("fit", one, "center")
+                    if one[0] == "image":
+                        acts[m.addAction(tr("Copy picture") + "  (Ctrl+C)")] = ("copy",)
                     acts[m.addAction(tr("Turn left"))] = ("cmd", "rot", -90)
                     acts[m.addAction(tr("Turn right"))] = ("cmd", "rot", 90)
                     acts[m.addAction(tr("Mirror"))] = ("cmd", "flip")
@@ -1236,6 +1262,10 @@ class MainWindow(QMainWindow):
                 if l.get("xref") == a[1] or l.get("text") == v.objects(idx).layers.get(a[1]):
                     v.set_layer(l["number"], False)
             self.layers.refresh()
+        elif a[0] == "fit":
+            v.fit_item(idx, a[1], a[2])
+        elif a[0] == "copy":
+            v.copy_picture()
         elif a[0] == "text":
             v.edit_text_block(idx, a[1])
         elif a[0] == "all":
