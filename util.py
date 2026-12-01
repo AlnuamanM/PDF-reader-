@@ -14,14 +14,18 @@ UPDATE_REPO = "AlnuamanM/DA-PDF-Reader-releases"
 
 # Shown once after the program was updated to this version.
 WHATS_NEW = [
-    "Update notice: a yellow bar under the ribbon, a button at the bottom right and a Windows notification when a new version is out (checked at start and every 2 hours)",
-    "Fixed: the text selection kept changing (and seemed to disappear) after letting go of the mouse button",
+    "Select objects: every object on the page gets a light dotted frame, so you see what can be picked (text, pictures, tables, markups, lines)",
+    "A small bar appears over the selection: Move, Edit, Turn, All, Delete and more",
+    "Select all with Ctrl+A or a box drawn with the mouse; move everything together",
+    "Smoother moving: the objects themselves follow the mouse; arrow keys nudge (Shift = 10×)",
+    "Text paragraphs can be moved and deleted; they keep their own font when possible",
+    "Edit text straight on the page: double-click a paragraph and type in the dashed box (the Aa button shows the font bar)",
 ]
 
 # Shown in Help > About and on the home page. Edit these lines to change the credits.
 CREDITS = {
     "product": "D&A PDF Reader",
-    "version": "3.11",
+    "version": "3.12",
     "name_en": "Al-Nu’man Munther",
     "name_ar": "المهندس المعماري النعمان منذر",
     "title_en": "Architect | Project Manager | Software Developer",

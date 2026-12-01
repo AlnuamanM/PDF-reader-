@@ -1193,7 +1193,9 @@ class MainWindow(QMainWindow):
         if n:
             acts[m.addAction(tr("Delete selected") + f" ({n})")] = ("del",)
             one = v._single(idx)
-            if one:
+            if one and one[0] == "text":
+                acts[m.addAction(tr("Edit text"))] = ("text", one[1])
+            elif one:
                 acts[m.addAction(tr("Size and position…"))] = ("cmd", "size")
                 if one[0] == "table":
                     acts[m.addAction(tr("Edit table"))] = ("cmd", "edit")
@@ -1215,6 +1217,7 @@ class MainWindow(QMainWindow):
         else:
             m.addAction(tr("Nothing selected")).setEnabled(False)
         m.addSeparator()
+        acts[m.addAction(tr("Select all objects") + "  (Ctrl+A)")] = ("all",)
         acts[m.addAction(tr("Back to text selection"))] = ("exit",)
         pick = m.exec(gpos)
         a = acts.get(pick)
@@ -1233,6 +1236,10 @@ class MainWindow(QMainWindow):
                 if l.get("xref") == a[1] or l.get("text") == v.objects(idx).layers.get(a[1]):
                     v.set_layer(l["number"], False)
             self.layers.refresh()
+        elif a[0] == "text":
+            v.edit_text_block(idx, a[1])
+        elif a[0] == "all":
+            v.select_all_objects(idx)
         elif a[0] == "exit":
             v.set_tool(None)
 
