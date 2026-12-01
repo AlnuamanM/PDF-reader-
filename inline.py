@@ -67,7 +67,7 @@ class _Grip(QWidget):
 
 class InlineEditor(QFrame):
     BAR_H = 16          # the small move strip above the text box (the formatting bar sits under the ribbon)
-    BAR_W = 0
+    BAR_W = 150
 
     def __init__(self, viewer, idx, rect, text, style, mode, fill):
         super().__init__(viewer.pages[idx])
@@ -181,21 +181,46 @@ class InlineEditor(QFrame):
         title = QLabel("Text")
         title.setStyleSheet("font-weight:600;")
         h.insertWidget(0, title)
+        self.host = host
         if host is not None:
             host.layout().addWidget(bar)
-            host.show()
         else:
             lay.addWidget(bar)
         self.handle = _Handle(self)
         self.handle.setFixedHeight(self.BAR_H)
         strip = QHBoxLayout()
         strip.setContentsMargins(0, 0, 0, 0)
+        strip.setSpacing(2)
         self.hpad = QWidget()
         self.hpad.setFixedWidth(0)
         strip.addWidget(self.hpad)
         strip.addWidget(self.handle)
+        # small buttons on the box itself: format bar on/off, apply, cancel
+        mini = "QToolButton { background: #1A73E8; color: white; border: none; border-radius: 4px; " \
+               "font-size: 10px; font-weight: 600; padding: 0px 5px; } QToolButton:checked { background: #0B4FA8; }"
+        self.fmt_btn = QToolButton()
+        self.fmt_btn.setText("Aa")
+        self.fmt_btn.setToolTip("Font, size, colour, direction… (show / hide the text bar)")
+        self.fmt_btn.setCheckable(True)
+        ok2 = QToolButton()
+        ok2.setText("✓")
+        ok2.setToolTip("Apply (Ctrl+Enter, or click anywhere outside the box)")
+        ok2.clicked.connect(lambda: self.viewer.close_inline(True))
+        no2 = QToolButton()
+        no2.setText("✕")
+        no2.setToolTip("Cancel (Esc)")
+        no2.clicked.connect(lambda: self.viewer.close_inline(False))
+        for b in (self.fmt_btn, ok2, no2):
+            b.setStyleSheet(mini)
+            b.setFixedHeight(self.BAR_H)
+            b.setFocusPolicy(Qt.NoFocus)
+            strip.addWidget(b)
         strip.addStretch()
         lay.addLayout(strip)
+        show_bar = bool(viewer.opts().get("text_bar", False))
+        self.fmt_btn.setChecked(show_bar)
+        self.fmt_btn.toggled.connect(self._toggle_bar)
+        self._toggle_bar(show_bar)
 
         self.edit = QPlainTextEdit()
         self.edit.setFrameShape(QFrame.NoFrame)
@@ -230,6 +255,18 @@ class InlineEditor(QFrame):
             self.edit.selectAll()
 
     # ---- look ----
+    def _toggle_bar(self, on):
+        """The formatting bar under the ribbon is optional: by default you just type on the page."""
+        try:
+            self.viewer.opts()["text_bar"] = bool(on)
+        except Exception:
+            pass
+        self.bar.setVisible(on)
+        if self.host is not None:
+            self.host.setVisible(on)
+        if hasattr(self, "edit"):
+            self.edit.setFocus()
+
     def cleanup(self):
         """Remove the formatting bar from under the ribbon."""
         host = getattr(self.viewer.main, "text_host", None)
@@ -274,7 +311,9 @@ class InlineEditor(QFrame):
         f.setItalic(self.style["italic"])
         self.edit.setFont(f)
         fill = _rgb(self.fill)
+        # a dashed selection box right on the page – no window
         self.edit.setStyleSheet(f"QPlainTextEdit {{ background: {fill.name()}; color: {c.name()}; "
+                                f"border: 1px dashed #1A73E8; "
                                 f"selection-background-color: #3390FF; selection-color: white; }}")
         if hasattr(self, "edit"):
             self._changed()
@@ -435,3 +474,140 @@ class NotePopup(QFrame):
 
     def text(self):
         return self.edit.toPlainText().strip()
+
+
+class _MoveGrip(QToolButton):
+    """Drag this to move everything that is selected."""
+
+    def __init__(self, bar):
+        super().__init__()
+        self.bar = bar
+        self.setText("✥ Move")
+        self.setToolTip("Drag to move the selection (or drag the object itself; arrow keys nudge)")
+        self.setCursor(Qt.SizeAllCursor)
+
+    def _pt(self, e):
+        page = self.bar.parentWidget()
+        p = page.mapFromGlobal(e.globalPosition().toPoint())
+        z = self.bar.viewer.zoom
+        return QPointF(p.x() / z, p.y() / z)
+
+    def mousePressEvent(self, e):
+        v = self.bar.viewer
+        if e.button() != Qt.LeftButton or not v.osel:
+            return
+        import pymupdf
+        p = self._pt(e)
+        self.bar.dragging = True
+        v._start_move(v.osel["page"], pymupdf.Point(p.x(), p.y()))
+
+    def mouseMoveEvent(self, e):
+        if self.bar.dragging:
+            v = self.bar.viewer
+            v.obj_move(v.osel["page"] if v.osel else 0, self._pt(e), e, True)
+
+    def mouseReleaseEvent(self, e):
+        if self.bar.dragging:
+            self.bar.dragging = False
+            v = self.bar.viewer
+            idx = v.odrag["page"] if v.odrag else 0
+            v.obj_release(idx, self._pt(e), e, True)
+
+
+class ObjectBar(QFrame):
+    """Small floating bar over the selected objects: move, edit, turn, delete."""
+
+    def __init__(self, viewer, page):
+        super().__init__(page)
+        self.viewer = viewer
+        self.idx = 0
+        self.dragging = False
+        self.setObjectName("objBar")
+        self.setStyleSheet(
+            "QFrame#objBar { background: #FFFFFF; border: 1px solid #1A73E8; border-radius: 7px; }"
+            "QToolButton { border: none; padding: 3px 7px; border-radius: 5px; color: #202124; }"
+            "QToolButton:hover { background: #E8F0FE; }"
+            "QToolButton#del { color: #C5221F; }")
+        h = QHBoxLayout(self)
+        h.setContentsMargins(3, 2, 3, 2)
+        h.setSpacing(1)
+        self.move_btn = _MoveGrip(self)
+        self.edit_btn = QToolButton()
+        self.edit_btn.setText("✎ Edit")
+        self.edit_btn.clicked.connect(self._edit)
+        self.left_btn = QToolButton()
+        self.left_btn.setText("⟲")
+        self.left_btn.setToolTip("Turn left 90°")
+        self.left_btn.clicked.connect(lambda: self._turn(-90))
+        self.right_btn = QToolButton()
+        self.right_btn.setText("⟳")
+        self.right_btn.setToolTip("Turn right 90°")
+        self.right_btn.clicked.connect(lambda: self._turn(90))
+        self.all_btn = QToolButton()
+        self.all_btn.setText("▣ All")
+        self.all_btn.setToolTip("Select every object on this page (Ctrl+A)")
+        self.all_btn.clicked.connect(lambda: self.viewer.select_all_objects(self.idx))
+        self.del_btn = QToolButton()
+        self.del_btn.setObjectName("del")
+        self.del_btn.setText("🗑 Delete")
+        self.del_btn.setToolTip("Delete the selection (Delete key)")
+        self.del_btn.clicked.connect(self.viewer.delete_selected_objects)
+        self.more_btn = QToolButton()
+        self.more_btn.setText("⋯")
+        self.more_btn.setToolTip("More: layer, style, opacity, mirror, bring to front…")
+        self.more_btn.clicked.connect(self._more)
+        for b in (self.move_btn, self.edit_btn, self.left_btn, self.right_btn, self.all_btn, self.del_btn,
+                  self.more_btn):
+            b.setFocusPolicy(Qt.NoFocus)
+            h.addWidget(b)
+        try:
+            from i18n import translate_widget
+            translate_widget(self)
+        except Exception:
+            pass
+
+    def configure(self, idx, kinds, n):
+        self.idx = idx
+        single = n == 1
+        self.edit_btn.setVisible(single and bool(kinds & {"text", "table", "image", "annot"}))
+        tip = {"text": "Type over this text right on the page (or double-click it)",
+               "table": "Edit the table cells", "image": "Exact size in mm",
+               "annot": "Edit the note / text"}
+        k = next(iter(kinds)) if kinds else ""
+        self.edit_btn.setToolTip(tip.get(k, ""))
+        turn = single and bool(kinds & {"image", "table"})
+        self.left_btn.setVisible(turn)
+        self.right_btn.setVisible(turn)
+        self.adjustSize()
+
+    def _one(self):
+        s = self.viewer.osel
+        return s["items"][0] if s and len(s["items"]) == 1 else None
+
+    def _edit(self):
+        it = self._one()
+        if not it:
+            return
+        v = self.viewer
+        if it[0] == "text":
+            v.edit_text_block(self.idx, it[1])
+        elif it[0] == "table":
+            v.requestTableEdit.emit(self.idx, it[1])
+        elif it[0] == "image":
+            v.requestImageSize.emit(self.idx, it[1])
+        elif it[0] == "annot":
+            v.open_note(self.idx, it[1])
+
+    def _turn(self, deg):
+        it = self._one()
+        if it and it[0] in ("image", "table"):
+            self.viewer.rotate_item(self.idx, it, deg)
+
+    def _more(self):
+        v = self.viewer
+        b = v.sel_bounds(self.idx)
+        if b is None:
+            return
+        pt = QPointF((b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2)
+        gpos = self.more_btn.mapToGlobal(self.more_btn.rect().bottomLeft())
+        v.requestObjectMenu.emit(self.idx, pt, gpos)

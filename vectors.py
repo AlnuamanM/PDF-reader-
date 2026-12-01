@@ -165,6 +165,7 @@ class PageObjects:
     def __init__(self, doc, page, max_items=400000):
         self.doc = doc
         self.paths, self.images, self.texts, self.forms, self.tables = [], [], [], [], []
+        self.bts = []            # whole text objects (BT … ET) of the page itself: where each text line starts
         self.truncated = False
         self.layers = layer_names(doc)
         self.tm = page.transformation_matrix
@@ -255,7 +256,8 @@ class PageObjects:
                     self.paths.append({"stream": sxref, "op": (a, b), "start": start, "rect": r,
                                        "segs": segs if len(segs) < 4000 else segs[:4000],
                                        "layer": self._layer(st["mc"]), "fill": op not in (b"S", b"s"),
-                                       "owner": st["owner"][-1] if st["owner"] else None})
+                                       "owner": st["owner"][-1] if st["owner"] else None,
+                                       "ctm": pymupdf.Matrix(st["ctm"])})
                 elif len(self.paths) >= self.max_items:
                     self.truncated = True
                 path_pts, segs, cur = [], [], None
@@ -275,8 +277,39 @@ class PageObjects:
             elif op == b"EMC":
                 if st["mc"]:
                     st["mc"].pop()
+            elif op == b"BT":
+                st["bt"] = {"stream": sxref, "a": a, "ctm": pymupdf.Matrix(st["ctm"]), "starts": [],
+                            "depth": depth, "layer": self._layer(st["mc"])}
+                st["tlm"] = pymupdf.Matrix(1, 0, 0, 1, 0, 0)
+                st["tmx"] = pymupdf.Matrix(st["tlm"])
+            elif op == b"ET":
+                bt = st.pop("bt", None)
+                if bt and bt["stream"] == sxref and bt["depth"] == 0 and bt["starts"]:
+                    self.bts.append({"stream": sxref, "span": (bt["a"], b), "ctm": bt["ctm"],
+                                     "starts": bt["starts"], "layer": bt["layer"]})
+            elif op in (b"Td", b"TD") and len(nums) >= 2:
+                if op == b"TD":
+                    st["tl"] = -nums[-1]
+                st["tlm"] = pymupdf.Matrix(1, 0, 0, 1, nums[-2], nums[-1]) * st.get("tlm", pymupdf.Matrix(1, 0, 0, 1, 0, 0))
+                st["tmx"] = pymupdf.Matrix(st["tlm"])
+            elif op == b"Tm" and len(nums) >= 6:
+                st["tlm"] = pymupdf.Matrix(*nums[-6:])
+                st["tmx"] = pymupdf.Matrix(st["tlm"])
+            elif op == b"TL" and nums:
+                st["tl"] = nums[-1]
+            elif op == b"T*":
+                st["tlm"] = pymupdf.Matrix(1, 0, 0, 1, 0, -st.get("tl", 0)) * st.get("tlm", pymupdf.Matrix(1, 0, 0, 1, 0, 0))
+                st["tmx"] = pymupdf.Matrix(st["tlm"])
             elif op in TEXT_SHOW:
+                if op in (b"'", b'"'):
+                    st["tlm"] = pymupdf.Matrix(1, 0, 0, 1, 0, -st.get("tl", 0)) * st.get("tlm", pymupdf.Matrix(1, 0, 0, 1, 0, 0))
+                    st["tmx"] = pymupdf.Matrix(st["tlm"])
                 self.texts.append({"stream": sxref, "span": (o0, b), "layer": self._layer(st["mc"])})
+                p0 = pymupdf.Point(0, 0) * (st.get("tmx", pymupdf.Matrix(1, 0, 0, 1, 0, 0)) * st["ctm"] * self.tm)
+                if st.get("bt") is not None:
+                    st["bt"]["starts"].append(p0)
+                if st.get("form_starts") is not None:
+                    st["form_starts"].append(p0)
             elif op == b"Do":
                 names = [v for k, v, _, _ in ops if k == "name"]
                 if names:
@@ -329,10 +362,19 @@ class PageObjects:
                         st["stack"].append(saved)
                         st["ctm"] = fm * saved
                         st["mc"].append(oc)
+                        top = depth == 0 and not spec
+                        if top:            # a form drawn by the page (e.g. text written by this program)
+                            st["form_starts"] = []
+                            n_before = (len(self.paths), len(self.images))
                         try:
                             self._walk(x, self.doc.xref_stream(x) or b"", _Res(self.doc, x), st, depth + 1)
                         except Exception:
                             pass
+                        if top:
+                            fs = st.pop("form_starts", None)
+                            if fs and (len(self.paths), len(self.images)) == n_before:   # nothing but text inside
+                                self.bts.append({"stream": sxref, "span": (o0, b), "ctm": pymupdf.Matrix(saved),
+                                                 "starts": fs, "layer": oc})
                         st["mc"].pop()
                         if spec:
                             st["owner"].pop()
@@ -416,7 +458,7 @@ def select_box(objs, r, crossing):
 
 
 def record(objs, kind, i):
-    return {"path": objs.paths, "image": objs.images, "table": objs.tables}[kind][i]
+    return {"path": objs.paths, "image": objs.images, "table": objs.tables, "bt": objs.bts}[kind][i]
 
 
 # --------------------------------------------------------------------------
@@ -444,7 +486,7 @@ def delete_objects(doc, objs, items):
         if kind == "path":
             p = objs.paths[i]
             edits.append((p["stream"], p["op"][0], p["op"][1], b"n"))
-        elif kind in ("image", "table"):
+        elif kind in ("image", "table", "bt"):
             im = record(objs, kind, i)
             edits.append((im["stream"], im["span"][0], im["span"][1], b""))
     _apply(doc, edits)
@@ -462,6 +504,43 @@ def transform_object(doc, objs, kind, i, d_page, gs=None):
     g = (b"/" + gs.encode() + b" gs ") if gs else b""
     rep = b"q " + g + cm + b" cm /" + im["name"].encode("latin-1") + b" Do Q"
     _apply(doc, [(im["stream"], im["span"][0], im["span"][1], rep)])
+
+
+def _transform_edit(objs, kind, i, d_page):
+    """The content-stream edit that applies a page-space change to one object."""
+    rec = record(objs, kind, i)
+    tm = objs.tm
+    D = tm * d_page * ~tm
+    C = rec["ctm"]
+    M = C * D * ~C
+    cm = " ".join(f"{v:.6g}" for v in (M.a, M.b, M.c, M.d, M.e, M.f)).encode()
+    if kind == "path":
+        if rec.get("start") is None:
+            return None
+        return (rec["stream"], rec["start"], rec["op"][1], None, b"q " + cm + b" cm ", b" Q")
+    if kind == "bt":           # a whole text object: wrapped, so the letters keep their own font exactly
+        return (rec["stream"], rec["span"][0], rec["span"][1], None, b"q " + cm + b" cm ", b" Q")  # wrap the path
+    rep = b"q " + cm + b" cm /" + rec["name"].encode("latin-1") + b" Do Q"
+    return (rec["stream"], rec["span"][0], rec["span"][1], rep)
+
+
+def transform_many(doc, objs, changes):
+    """changes: [(kind, i, page-space matrix)] for lines, pictures and tables – applied in one go."""
+    by = {}
+    for kind, i, d in changes:
+        e = _transform_edit(objs, kind, i, d)
+        if e:
+            by.setdefault(e[0], []).append(e)
+    for x, lst in by.items():
+        data = bytearray(doc.xref_stream(x))
+        done = None
+        for e in sorted(lst, key=lambda t: t[1], reverse=True):
+            a, b = e[1], e[2]
+            if done is not None and b > done:
+                continue
+            data[a:b] = (e[4] + bytes(data[a:b]) + e[5]) if e[3] is None else e[3]
+            done = a
+        doc.update_stream(x, bytes(data))
 
 
 def rect_change(old, new):
