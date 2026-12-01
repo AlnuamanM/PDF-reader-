@@ -21,6 +21,7 @@ WHATS_NEW = [
     "Drag picture files from Windows onto a page to put them exactly there",
     "Right-click a picture: fit page width, fit whole page, centre on page",
     "Fixed: moving or turning objects could, rarely, damage the page",
+    "Fixed: in some files a selected text object did not delete; the Delete key now also removes selected text",
 ]
 
 # Shown in Help > About and on the home page. Edit these lines to change the credits.
