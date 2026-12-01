@@ -885,6 +885,8 @@ class Viewer(QScrollArea):
             if e.matches(QKeySequence.SelectAll):
                 self.select_all_objects()
                 return
+            if e.matches(QKeySequence.Copy) and self.copy_picture():
+                return
             arrows = {Qt.Key_Left: (-1, 0), Qt.Key_Right: (1, 0), Qt.Key_Up: (0, -1), Qt.Key_Down: (0, 1)}
             if e.key() in arrows and self.osel:
                 step = 10.0 if e.modifiers() & Qt.ShiftModifier else 1.0
@@ -904,6 +906,9 @@ class Viewer(QScrollArea):
                 if it:
                     self.edit_text_block(self.osel["page"], it[1])
                     return
+        if e.key() == Qt.Key_Delete and self.tool is None and self.has_selection():
+            self.delete_selected_text()             # Delete key removes the selected text
+            return
         if e.matches(QKeySequence.SelectAll) and self.tool is None and self.pages:
             self.select_all_page(self.current_page())
             return
@@ -2187,7 +2192,36 @@ class Viewer(QScrollArea):
 
     @staticmethod
     def _handles(vr):
-        return {"tl": vr.tl, "tr": vr.tr, "bl": vr.bl, "br": vr.br}
+        cx, cy = (vr.x0 + vr.x1) / 2, (vr.y0 + vr.y1) / 2
+        return {"tl": vr.tl, "tr": vr.tr, "bl": vr.bl, "br": vr.br,
+                "t": pymupdf.Point(cx, vr.y0), "b": pymupdf.Point(cx, vr.y1),
+                "l": pymupdf.Point(vr.x0, cy), "r": pymupdf.Point(vr.x1, cy)}
+
+    def _obj_cursor(self, idx, p):
+        """Arrows over the handles, so it is clear what dragging there will do."""
+        one = self._single(idx, ("image", "table", "annot"))
+        tol = 7.0 / self.zoom
+        if one:
+            vr = self.item_view_rect(idx, one)
+            if vr is not None:
+                if one[0] in ("image", "table"):
+                    rh = self._rot_handle(vr)
+                    if abs(rh.x - p.x) <= tol * 1.3 and abs(rh.y - p.y) <= tol * 1.3:
+                        return Qt.CrossCursor
+                if self._can_resize(idx, one):
+                    shapes = {"tl": Qt.SizeFDiagCursor, "br": Qt.SizeFDiagCursor, "tr": Qt.SizeBDiagCursor,
+                              "bl": Qt.SizeBDiagCursor, "t": Qt.SizeVerCursor, "b": Qt.SizeVerCursor,
+                              "l": Qt.SizeHorCursor, "r": Qt.SizeHorCursor}
+                    for k, h in self._handles(vr).items():
+                        if abs(h.x - p.x) <= tol and abs(h.y - p.y) <= tol:
+                            return shapes[k]
+        if self._in_selection(idx, p):
+            return Qt.SizeAllCursor
+        return self.page_cursor()
+
+    def _rot_handle(self, vr):
+        """The round handle above a picture / table: drag it to turn the object."""
+        return pymupdf.Point((vr.x0 + vr.x1) / 2, vr.y0 - 24 / self.zoom)
 
     # -- markups (annotations) as objects --
     def annots_info(self, idx):
@@ -2279,6 +2313,14 @@ class Viewer(QScrollArea):
                                       "look": self._span_look(sp)})
             except Exception:
                 lines = []
+            try:          # text inside a table belongs to the table
+                tabs = [t["rect"] for t in self.objects(idx).tables if t.get("rect") is not None]
+            except Exception:
+                tabs = []
+            if tabs:
+                lines = [l for l in lines if not any(t.contains(pymupdf.Point((l["bbox"].x0 + l["bbox"].x1) / 2,
+                                                                              (l["bbox"].y0 + l["bbox"].y1) / 2))
+                                                     for t in tabs)]
             groups = []
             for ln in sorted(lines, key=lambda l: (l["bbox"].y0, l["bbox"].x0)):
                 r = ln["bbox"]
@@ -2517,6 +2559,15 @@ class Viewer(QScrollArea):
         tol_v = 7.0 / self.zoom
         shift = bool(e is not None and e.modifiers() & Qt.ShiftModifier)
         one = self._single(idx, ("image", "table", "annot"))
+        if one and e is not None and one[0] in ("image", "table"):
+            vr = self.item_view_rect(idx, one)
+            rh = self._rot_handle(vr) if vr is not None else None
+            if rh is not None and abs(rh.x - p.x) <= tol_v * 1.3 and abs(rh.y - p.y) <= tol_v * 1.3:
+                c = pymupdf.Point((vr.x0 + vr.x1) / 2, (vr.y0 + vr.y1) / 2)
+                self.odrag = {"mode": "rot", "page": idx, "items": [one], "orig": vr, "rect": vr, "p0": p,
+                              "c": c, "a0": math.degrees(math.atan2(p.y - c.y, p.x - c.x)), "angle": 0.0}
+                self._grab_previews(idx, [one])
+                return
         if one and e is not None and self._can_resize(idx, one):
             vr = self.item_view_rect(idx, one)
             if vr is not None:
@@ -2561,6 +2612,27 @@ class Viewer(QScrollArea):
                 if e is not None and e.modifiers() & Qt.ShiftModifier:      # Shift: only across or only down
                     dx, dy = (dx, 0) if abs(dx) >= abs(dy) else (0, dy)
                 d["rect"] = pymupdf.Rect(o.x0 + dx, o.y0 + dy, o.x1 + dx, o.y1 + dy)
+            elif d["mode"] == "rot":
+                c = d["c"]
+                a = math.degrees(math.atan2(p.y - c.y, p.x - c.x)) - d["a0"]
+                a = (a + 180) % 360 - 180
+                if e is not None and e.modifiers() & Qt.ShiftModifier:      # Shift: steps of 15°
+                    a = round(a / 15) * 15
+                elif min(abs(a - k) for k in (-180, -90, 0, 90, 180)) < 3:   # gentle pull to the right angles
+                    a = min((-180, -90, 0, 90, 180), key=lambda k: abs(a - k))
+                d["angle"] = a
+                self.message.emit(f"{a:+.0f}°")
+            elif d["mode"] in ("t", "b", "l", "r"):
+                r = pymupdf.Rect(o)
+                if d["mode"] == "l":
+                    r.x0 = min(p.x, o.x1 - 3)
+                elif d["mode"] == "r":
+                    r.x1 = max(p.x, o.x0 + 3)
+                elif d["mode"] == "t":
+                    r.y0 = min(p.y, o.y1 - 3)
+                else:
+                    r.y1 = max(p.y, o.y0 + 3)
+                d["rect"] = r
             else:
                 fixed = {"tl": o.br, "tr": o.bl, "bl": o.tr, "br": o.tl}[d["mode"]]
                 r = pymupdf.Rect(fixed, p).normalize()
@@ -2574,7 +2646,7 @@ class Viewer(QScrollArea):
                     r = pymupdf.Rect(x0, y0, x0 + w, y0 + h)
                 if r.width > 3 and r.height > 3:
                     d["rect"] = r
-            if d["mode"] != "move":
+            if d["mode"] not in ("move", "rot"):
                 self.message.emit(f"{d['rect'].width * eng.PT_MM:.1f} × {d['rect'].height * eng.PT_MM:.1f} mm")
             self.objbar_hide()
             self.pages[idx].update()
@@ -2582,6 +2654,7 @@ class Viewer(QScrollArea):
             self.draft["pts"][1] = (p.x, p.y)
             self.pages[idx].update()
         elif e is not None and not (e.buttons() & Qt.LeftButton):
+            self.pages[idx].setCursor(self._obj_cursor(idx, p))
             h = self.item_at(idx, p, with_paths=False)
             if h != getattr(self, "_hover", None):
                 self._hover = h
@@ -2598,6 +2671,13 @@ class Viewer(QScrollArea):
             self.update_objbar()
             for w in self.pages:
                 w.update()
+            return
+        if d and dragged and d["mode"] == "rot":
+            if abs(d.get("angle", 0)) > 0.2:
+                self.rotate_item(d["page"], d["items"][0], d["angle"])
+            else:
+                self.update_objbar()
+                self.pages[idx].update()
             return
         if d and dragged and d["rect"] != d["orig"]:
             if d["mode"] == "move":
@@ -2755,8 +2835,20 @@ class Viewer(QScrollArea):
                 if len(s["items"]) == 1 and self._can_resize(idx, item):
                     p.setPen(QPen(QColor("#1A73E8"), 1.5))
                     p.setBrush(QColor("white"))
-                    for h in self._handles(vr).values():
-                        p.drawRect(QRectF(h.x * z - 5, h.y * z - 5, 10, 10))
+                    for k, h in self._handles(vr).items():
+                        if len(k) == 2:
+                            p.drawRect(QRectF(h.x * z - 5, h.y * z - 5, 10, 10))
+                        else:          # side handles: stretch in one direction
+                            w_, h_ = (12, 6) if k in ("t", "b") else (6, 12)
+                            p.drawRoundedRect(QRectF(h.x * z - w_ / 2, h.y * z - h_ / 2, w_, h_), 2, 2)
+                    if item[0] in ("image", "table"):
+                        rh = self._rot_handle(vr)
+                        p.drawLine(QPointF(rh.x * z, rh.y * z + 6), QPointF(rh.x * z, vr.y0 * z - 2))
+                        p.setBrush(QColor("#1A73E8"))
+                        p.drawEllipse(QPointF(rh.x * z, rh.y * z), 6, 6)
+                        p.setPen(QPen(QColor("white"), 1.4))
+                        p.setBrush(Qt.NoBrush)
+                        p.drawArc(QRectF(rh.x * z - 3.5, rh.y * z - 3.5, 7, 7), 30 * 16, 270 * 16)
                     p.setBrush(Qt.NoBrush)
         if d:
             # live preview: the objects themselves follow the mouse
@@ -2764,7 +2856,21 @@ class Viewer(QScrollArea):
             sy = d["rect"].height / max(1e-6, d["orig"].height)
             for vr, pm in getattr(self, "_drag_pix", []):
                 p.fillRect(QRectF(vr.x0 * z, vr.y0 * z, vr.width * z, vr.height * z), QColor(255, 255, 255, 170))
-            for vr, pm in getattr(self, "_drag_pix", []):
+            for vr, pm in (getattr(self, "_drag_pix", []) if d["mode"] == "rot" else []):
+                c = d["c"]
+                p.save()
+                p.translate(c.x * z, c.y * z)
+                p.rotate(d.get("angle", 0.0))
+                p.setOpacity(0.9)
+                p.drawPixmap(QRectF(-vr.width * z / 2 - 1, -vr.height * z / 2 - 1, vr.width * z + 3, vr.height * z + 3),
+                             pm, QRectF(pm.rect()))
+                p.setOpacity(1.0)
+                p.setPen(QPen(QColor("#1A73E8"), 1.5, Qt.DashLine))
+                p.drawRect(QRectF(-vr.width * z / 2, -vr.height * z / 2, vr.width * z, vr.height * z))
+                p.restore()
+                p.setPen(QColor("#1A73E8"))
+                p.drawText(QPointF(c.x * z + 10, c.y * z), f"{d.get('angle', 0.0):+.0f}°")
+            for vr, pm in (getattr(self, "_drag_pix", []) if d["mode"] != "rot" else []):
                 nx = d["rect"].x0 + (vr.x0 - d["orig"].x0) * sx
                 ny = d["rect"].y0 + (vr.y0 - d["orig"].y0) * sy
                 tgt = QRectF(nx * z - 1, ny * z - 1, vr.width * sx * z + 3, vr.height * sy * z + 3)
@@ -2772,8 +2878,20 @@ class Viewer(QScrollArea):
                 p.drawPixmap(tgt, pm, QRectF(pm.rect()))
                 p.setOpacity(1.0)
             r = d["rect"]
-            p.setPen(QPen(QColor("#1A73E8"), 1.5, Qt.DashLine))
-            p.drawRect(QRectF(r.x0 * z - 2, r.y0 * z - 2, r.width * z + 4, r.height * z + 4))
+            if d["mode"] != "rot":
+                p.setPen(QPen(QColor("#1A73E8"), 1.5, Qt.DashLine))
+                p.drawRect(QRectF(r.x0 * z - 2, r.y0 * z - 2, r.width * z + 4, r.height * z + 4))
+            if d["mode"] not in ("move", "rot"):      # the size, right by the mouse
+                lab = f"{r.width * eng.PT_MM:.0f} × {r.height * eng.PT_MM:.0f} mm"
+                fm = p.fontMetrics()
+                bw, bh = fm.horizontalAdvance(lab) + 10, fm.height() + 4
+                bx, by = r.x1 * z + 8, r.y1 * z + 8
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor(26, 115, 232, 230))
+                p.drawRoundedRect(QRectF(bx, by, bw, bh), 4, 4)
+                p.setPen(QColor("white"))
+                p.drawText(QRectF(bx, by, bw, bh), Qt.AlignCenter, lab)
+                p.setBrush(Qt.NoBrush)
         dr = self.draft
         if dr and dr.get("kind") == "objbox" and dr["page"] == idx:
             (x0, y0), (x1, y1) = dr["pts"]
@@ -2807,9 +2925,10 @@ class Viewer(QScrollArea):
         z = self.zoom
         page = self.pages[idx]
         x = int(b.x0 * z)
-        y = int(b.y0 * z) - bar.height() - 8
+        gap = 38 if self._single(idx, ("image", "table")) else 8      # keep the turning handle free
+        y = int(b.y0 * z) - bar.height() - gap
         if y < 0:
-            y = int(b.y1 * z) + 8
+            y = int(b.y1 * z) + 12
         x = max(0, min(x, page.width() - bar.width()))
         y = max(0, min(y, page.height() - bar.height()))
         bar.move(x, y)
@@ -2907,6 +3026,111 @@ class Viewer(QScrollArea):
         self.update_objbar()
         for w in self.pages:
             w.update()
+
+    def place_picture(self, img, idx=None, center=None, width_pt=None):
+        """Put a picture (QImage) on the page right away – at center (view units) or in the middle of what you see."""
+        if img is None or img.isNull():
+            return False
+        if idx is None:
+            idx = self.current_page()
+        if center is None:
+            pw = self.pages[idx]
+            vc = self.viewport().rect().center()
+            q = pw.mapFrom(self.viewport(), vc)
+            W, H = self.page_sizes[idx]
+            center = (min(max(q.x() / self.zoom, W * 0.2), W * 0.8), min(max(q.y() / self.zoom, H * 0.2), H * 0.8))
+        self.pending_image = img.convertToFormat(QImage.Format_ARGB32)
+        self.place_kind, self.place_repeat, self.stamp_angle = "picture", False, 0.0
+        self.commit_image(idx, center, None, width_pt)
+        return True
+
+    def paste_picture(self):
+        """Ctrl+V: a picture copied from anywhere (screenshot, Word, AutoCAD, a file in Explorer) goes on the page."""
+        md = QApplication.clipboard().mimeData()
+        img = None
+        if md is not None and md.hasImage():
+            img = QImage(md.imageData())
+        elif md is not None and md.hasUrls():
+            for u in md.urls():
+                f = u.toLocalFile()
+                if f.lower().endswith((".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff", ".webp")):
+                    img = QImage(f)
+                    break
+        if img is None or img.isNull():
+            self.message.emit("There is no picture on the clipboard.")
+            return False
+        w = None
+        last = getattr(self, "_copied", None)
+        center = None
+        if last and last[1] is not None and (last[0] == img.cacheKey() or img.size() == last[2]):
+            r = last[1]           # pasting what was copied here: same size, a little lower right
+            if r is not None:
+                w = r.width
+                center = ((r.x0 + r.x1) / 2 + 12, (r.y0 + r.y1) / 2 + 12)
+                self._copied = (last[0], pymupdf.Rect(r.x0 + 12, r.y0 + 12, r.x1 + 12, r.y1 + 12), last[2])
+        return self.place_picture(img, center=center, width_pt=w)
+
+    def copy_picture(self):
+        """Ctrl+C on a selected picture: copy it, to paste it again here or anywhere else."""
+        one = self.osel and self._single(self.osel["page"], ("image",))
+        if not one:
+            return False
+        idx = self.osel["page"]
+        rec = self.objects(idx).images[one[1]]
+        try:
+            pix = pymupdf.Pixmap(self.doc, rec["xref"])
+            sm = 0
+            try:
+                sm = int(self.doc.xref_get_key(rec["xref"], "SMask")[1].split()[0])
+            except Exception:
+                sm = 0
+            if sm:
+                pix = pymupdf.Pixmap(pix, pymupdf.Pixmap(self.doc, sm))
+            if pix.colorspace and pix.colorspace.n not in (1, 3):
+                pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
+            img = QImage.fromData(pix.tobytes("png"))
+        except Exception:
+            vr = self.item_view_rect(idx, one)
+            img = QImage.fromData(self.doc[idx].get_pixmap(clip=self._to_page(idx, vr), dpi=200).tobytes("png"))
+        if img.isNull():
+            return False
+        try:       # turn / mirror it the way it looks on the page
+            from PySide6.QtGui import QTransform
+            o = self.objects(idx)
+            M = rec["ctm"] * o.tm * self.doc[idx].rotation_matrix
+            W, H = img.width(), img.height()
+            t = QTransform(M.a / W, M.b / W, -M.c / H, -M.d / H, 0, 0)
+            s = W / max(1e-6, math.hypot(M.a, M.b))
+            t = t * QTransform.fromScale(s, s)
+            if abs(t.m12()) > 1e-6 or abs(t.m21()) > 1e-6 or t.m11() < 0 or t.m22() < 0:
+                img = img.convertToFormat(QImage.Format_ARGB32).transformed(t, Qt.SmoothTransformation)
+        except Exception:
+            pass
+        QApplication.clipboard().setImage(img)
+        self._copied = (img.cacheKey(), self.item_view_rect(idx, one), img.size())
+        self.message.emit("Picture copied – Ctrl+V puts a copy on the page.")
+        return True
+
+    def fit_item(self, idx, item, how):
+        """'width': as wide as the page (inside 10 mm margins); 'center': middle of the page; 'page': fit whole."""
+        vr = self.item_view_rect(idx, item)
+        if vr is None:
+            return
+        W, H = self.page_sizes[idx]
+        m = 10 / eng.PT_MM
+        if how == "center":
+            dx, dy = (W - vr.width) / 2 - vr.x0, (H - vr.height) / 2 - vr.y0
+            new = pymupdf.Rect(vr.x0 + dx, vr.y0 + dy, vr.x1 + dx, vr.y1 + dy)
+        else:
+            k = (W - 2 * m) / vr.width
+            if how == "page" or vr.height * k > H - 2 * m:      # never taller than the page
+                k = min(k, (H - 2 * m) / vr.height)
+            w, h = vr.width * k, vr.height * k
+            new = pymupdf.Rect((W - w) / 2, vr.y0 if how == "width" else (H - h) / 2, (W + w) / 2,
+                               (vr.y0 if how == "width" else (H - h) / 2) + h)
+            if new.y1 > H - m:
+                new = pymupdf.Rect(new.x0, H - m - h, new.x1, H - m)
+        self.set_item_rect(idx, item, new, vr)
 
     def select_image_at(self, idx, view_rect):
         self.select_item_near(idx, "image", view_rect)
@@ -3191,13 +3415,12 @@ class Viewer(QScrollArea):
         xs = [i for k, i in items if k == "annot"]
         rest = [it for it in items if it[0] in ("path", "image", "table")]
         texts = []
-        for k, i in items:
-            if k == "text":
-                tb = self.text_blocks(idx)[i]
-                if tb.get("bts"):
-                    rest += [("bt", j) for j in tb["bts"]]
-                else:
-                    texts.append(tb)
+        all_texts = [self.text_blocks(idx)[i] for k, i in items if k == "text"]
+        for tb in all_texts:
+            if tb.get("bts"):
+                rest += [("bt", j) for j in tb["bts"]]
+            else:
+                texts.append(tb)
 
         def fn(doc):
             if rest:
@@ -3215,6 +3438,19 @@ class Viewer(QScrollArea):
                                 pg.delete_annot(b)
             if texts:
                 self._rewrite_lines(idx, pg, texts, None)
+            # make sure the text really went (some files draw text in ways that need a stronger cut)
+            left = []
+            for tb in all_texts:
+                for ln in tb["lines"]:
+                    b = ln["bbox"]
+                    cy = (b.y0 + b.y1) / 2
+                    strip = pymupdf.Rect(b.x0 + 0.5, cy - 0.5, b.x1 - 0.5, cy + 0.5)
+                    if pg.get_text("text", clip=strip).strip():
+                        left.append(b)
+            if left:
+                for b in left:
+                    pg.add_redact_annot(b, fill=None)
+                pg.apply_redactions(images=0, graphics=0)
         self.mutate(fn, f"Delete {len(items)} object(s) (p.{idx + 1})")
         self.osel = None
         self.objbar_hide()

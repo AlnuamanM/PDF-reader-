@@ -457,6 +457,12 @@ def select_box(objs, r, crossing):
     return out
 
 
+def _num(v):
+    """A number as PDF wants it: never 1e-05 style (that breaks the page)."""
+    t = f"{v:.6f}".rstrip("0").rstrip(".")
+    return "0" if t in ("", "-0") else t
+
+
 def record(objs, kind, i):
     return {"path": objs.paths, "image": objs.images, "table": objs.tables, "bt": objs.bts}[kind][i]
 
@@ -500,7 +506,7 @@ def transform_object(doc, objs, kind, i, d_page, gs=None):
     D = tm * d_page * ~tm
     C = im["ctm"]
     M = C * D * ~C
-    cm = " ".join(f"{v:.6g}" for v in (M.a, M.b, M.c, M.d, M.e, M.f)).encode()
+    cm = " ".join(_num(v) for v in (M.a, M.b, M.c, M.d, M.e, M.f)).encode()
     g = (b"/" + gs.encode() + b" gs ") if gs else b""
     rep = b"q " + g + cm + b" cm /" + im["name"].encode("latin-1") + b" Do Q"
     _apply(doc, [(im["stream"], im["span"][0], im["span"][1], rep)])
@@ -513,7 +519,7 @@ def _transform_edit(objs, kind, i, d_page):
     D = tm * d_page * ~tm
     C = rec["ctm"]
     M = C * D * ~C
-    cm = " ".join(f"{v:.6g}" for v in (M.a, M.b, M.c, M.d, M.e, M.f)).encode()
+    cm = " ".join(_num(v) for v in (M.a, M.b, M.c, M.d, M.e, M.f)).encode()
     if kind == "path":
         if rec.get("start") is None:
             return None
@@ -582,7 +588,7 @@ def bring_to_front(doc, page, objs, kind, i):
     if not im.get("top"):
         return False
     C = im["ctm"]
-    cm = " ".join(f"{v:.6g}" for v in (C.a, C.b, C.c, C.d, C.e, C.f)).encode()
+    cm = " ".join(_num(v) for v in (C.a, C.b, C.c, C.d, C.e, C.f)).encode()
     g = (b"/" + im["gs"].encode() + b" gs ") if im.get("gs") else b""
     data = b"q " + g + cm + b" cm /" + im["name"].encode("latin-1") + b" Do Q"
     _apply(doc, [(im["stream"], im["span"][0], im["span"][1], b"")])
