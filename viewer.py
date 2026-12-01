@@ -906,6 +906,9 @@ class Viewer(QScrollArea):
                 if it:
                     self.edit_text_block(self.osel["page"], it[1])
                     return
+        if e.key() == Qt.Key_Delete and self.tool is None and self.has_selection():
+            self.delete_selected_text()             # Delete key removes the selected text
+            return
         if e.matches(QKeySequence.SelectAll) and self.tool is None and self.pages:
             self.select_all_page(self.current_page())
             return
@@ -2310,6 +2313,14 @@ class Viewer(QScrollArea):
                                       "look": self._span_look(sp)})
             except Exception:
                 lines = []
+            try:          # text inside a table belongs to the table
+                tabs = [t["rect"] for t in self.objects(idx).tables if t.get("rect") is not None]
+            except Exception:
+                tabs = []
+            if tabs:
+                lines = [l for l in lines if not any(t.contains(pymupdf.Point((l["bbox"].x0 + l["bbox"].x1) / 2,
+                                                                              (l["bbox"].y0 + l["bbox"].y1) / 2))
+                                                     for t in tabs)]
             groups = []
             for ln in sorted(lines, key=lambda l: (l["bbox"].y0, l["bbox"].x0)):
                 r = ln["bbox"]
@@ -3404,13 +3415,12 @@ class Viewer(QScrollArea):
         xs = [i for k, i in items if k == "annot"]
         rest = [it for it in items if it[0] in ("path", "image", "table")]
         texts = []
-        for k, i in items:
-            if k == "text":
-                tb = self.text_blocks(idx)[i]
-                if tb.get("bts"):
-                    rest += [("bt", j) for j in tb["bts"]]
-                else:
-                    texts.append(tb)
+        all_texts = [self.text_blocks(idx)[i] for k, i in items if k == "text"]
+        for tb in all_texts:
+            if tb.get("bts"):
+                rest += [("bt", j) for j in tb["bts"]]
+            else:
+                texts.append(tb)
 
         def fn(doc):
             if rest:
@@ -3428,6 +3438,19 @@ class Viewer(QScrollArea):
                                 pg.delete_annot(b)
             if texts:
                 self._rewrite_lines(idx, pg, texts, None)
+            # make sure the text really went (some files draw text in ways that need a stronger cut)
+            left = []
+            for tb in all_texts:
+                for ln in tb["lines"]:
+                    b = ln["bbox"]
+                    cy = (b.y0 + b.y1) / 2
+                    strip = pymupdf.Rect(b.x0 + 0.5, cy - 0.5, b.x1 - 0.5, cy + 0.5)
+                    if pg.get_text("text", clip=strip).strip():
+                        left.append(b)
+            if left:
+                for b in left:
+                    pg.add_redact_annot(b, fill=None)
+                pg.apply_redactions(images=0, graphics=0)
         self.mutate(fn, f"Delete {len(items)} object(s) (p.{idx + 1})")
         self.osel = None
         self.objbar_hide()
