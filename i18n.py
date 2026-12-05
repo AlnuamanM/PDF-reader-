@@ -117,6 +117,8 @@ AR = {
     "Put a copied picture on the page (screenshot, from Word, AutoCAD, a file…) – Ctrl+V": "ضع صورة منسوخة على الصفحة (لقطة شاشة، من Word أو AutoCAD أو ملف…) – Ctrl+V",
     "Fit page width": "بعرض الصفحة", "Fit whole page": "بحجم الصفحة كاملة", "Centre on page": "في منتصف الصفحة",
     "Copy picture": "نسخ الصورة", "Picture copied – Ctrl+V puts a copy on the page.": "تم نسخ الصورة – Ctrl+V يضع نسخة على الصفحة.",
+    "Cover the selected text permanently. The letters under it are removed from the file.": "تغطية النص المحدد نهائياً. الحروف تحته تُحذف من الملف.",
+    "■ Black": "■ أسود", "□ White": "□ أبيض", "Cover the selected text for good – in black or white": "تعتيم النص المحدد نهائياً – بالأسود أو الأبيض",
     "Hide layer": "إخفاء الطبقة", "Nothing selected": "لا يوجد تحديد", "Back to text selection": "رجوع لتحديد النص",
     "Delete everything on the layer": "حذف كل محتوى الطبقة", "on all pages? (You can undo this.)": "في كل الصفحات؟ (يمكن التراجع)",
     "Delete layer…": "حذف الطبقة…", "Size and position": "الحجم والموقع", "From left": "من اليسار", "From top": "من الأعلى",

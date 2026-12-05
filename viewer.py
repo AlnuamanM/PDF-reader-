@@ -1965,16 +1965,17 @@ class Viewer(QScrollArea):
         """Derotation matrix for the screen orientation (valid while a change is being applied)."""
         return self._derot_cache[idx]
 
-    def delete_selected_text(self, redact=False):
+    def delete_selected_text(self, redact=False, color=(0, 0, 0)):
+        """Delete the selected letters (nothing is painted in their place), or black / white them out for good."""
         if not self.has_selection():
             return
         idx, rects = self.selection_rects()
-        label = "Redact" if redact else "Delete text"
+        label = ("Black out" if tuple(color) == (0, 0, 0) else "White out") if redact else "Delete text"
 
         def fn(doc):
             pg = doc[idx]
             for r in rects:
-                pg.add_redact_annot(r, fill=(0, 0, 0) if redact else (1, 1, 1))
+                pg.add_redact_annot(r, fill=tuple(color) if redact else None)
             if redact:
                 pg.apply_redactions()
             else:
@@ -3139,6 +3140,53 @@ class Viewer(QScrollArea):
         if self.tool != "objects":
             self.set_tool("objects")
 
+    @staticmethod
+    def _lines_present(pg, lines):
+        """Which of these text lines still have letters on the page (one text read for all of them)."""
+        try:
+            words = [pymupdf.Rect(w[:4]) for w in pg.get_text("words")]
+        except Exception:
+            return [True] * len(lines)
+        out = []
+        for ln in lines:
+            b = ln["bbox"]
+            cy = (b.y0 + b.y1) / 2
+            strip = pymupdf.Rect(b.x0 + 0.5, cy - 0.6, b.x1 - 0.5, cy + 0.6)
+            out.append(any(w.intersects(strip) for w in words))
+        return out
+
+    def _guarded(self, doc, idx, o, action, records, protect):
+        """Run a change of the page's own drawing instructions; if any text that must stay (protect) lost
+        letters, put the instructions back exactly as they were and say so (False)."""
+        pg = doc[idx]
+        xrefs = {r["stream"] for r in records if r.get("stream")}
+        saved = {x: doc.xref_stream(x) for x in xrefs}
+        before = self._lines_present(pg, protect)
+        action(doc)
+        pg = doc[idx]
+        after = self._lines_present(pg, protect)
+        if any(b and not a for b, a in zip(before, after)):
+            for x, data in saved.items():
+                doc.update_stream(x, data)
+            return False
+        return True
+
+    def _cut_text(self, pg, groups):
+        """Remove whatever letters of these paragraphs are still there: a thin cut first, then a full one."""
+        for full in (False, True):
+            lines = [ln for tb in groups for ln in tb["lines"]]
+            pres = self._lines_present(pg, lines)
+            left = [ln["bbox"] for ln, p in zip(lines, pres) if p]
+            if not left:
+                return
+            for b in left:
+                if full:
+                    pg.add_redact_annot(b, fill=None)
+                else:
+                    cy, hh = (b.y0 + b.y1) / 2, max(0.5, b.height * 0.2)
+                    pg.add_redact_annot(pymupdf.Rect(b.x0 - 0.5, cy - hh, b.x1 + 0.5, cy + hh), fill=None)
+            pg.apply_redactions(images=0, graphics=0)
+
     def move_items(self, idx, items, dx, dy):
         """Move several objects at once (lines, pictures, tables, markups and text) by dx, dy (view units)."""
         o = self.objects(idx)
@@ -3163,14 +3211,25 @@ class Viewer(QScrollArea):
         dvec = (pymupdf.Point(dx, dy) * dm) - (pymupdf.Point(0, 0) * dm)
         R = self.total_rotation(idx)
 
+        native = [tb for k, i in items if k == "text" for tb in [self.text_blocks(idx)[i]] if tb.get("bts")]
+        chosen = {id(tb) for tb in native} | {id(tb) for tb in texts}
+        protect = [ln for tb in self.text_blocks(idx) if id(tb) not in chosen for ln in tb["lines"]]
+        records = [vectors.record(o, k, i) for k, i, _ in stream]
+
         def fn(doc):
+            fallback = []
             if stream:
-                vectors.transform_many(doc, o, stream)
+                ok = self._guarded(doc, idx, o, lambda d: vectors.transform_many(d, o, stream), records, protect)
+                if not ok:          # the file mixes these letters with others: move the rest, write the text again
+                    rest = [s for s in stream if s[0] != "bt"]
+                    if rest:
+                        vectors.transform_many(doc, o, rest)
+                    fallback = native
             pg = doc[idx]
             for x in annots:
                 self._shift_annot(pg, x, dvec)
-            if texts:
-                self._rewrite_lines(idx, pg, texts, dvec)
+            if texts or fallback:
+                self._rewrite_lines(idx, pg, texts + fallback, dvec)
         n = len(items)
         self.mutate(fn, f"Move {n} object(s) (p.{idx + 1})")
         self._keep_tool()
@@ -3422,9 +3481,17 @@ class Viewer(QScrollArea):
             else:
                 texts.append(tb)
 
+        chosen = {id(tb) for tb in all_texts}
+        protect = [ln for tb in self.text_blocks(idx) if id(tb) not in chosen for ln in tb["lines"]]
+        records = [vectors.record(o, k, i) for k, i in rest]
+
         def fn(doc):
             if rest:
-                vectors.delete_objects(doc, o, rest)
+                ok = self._guarded(doc, idx, o, lambda d: vectors.delete_objects(d, o, rest), records, protect)
+                if not ok:          # letters of other text sat in the same pieces: delete the rest, cut the text
+                    others = [r for r in rest if r[0] != "bt"]
+                    if others:
+                        vectors.delete_objects(doc, o, others)
             pg = doc[idx]
             for x in xs:
                 a = self._find_annot(pg, x)
@@ -3436,21 +3503,8 @@ class Viewer(QScrollArea):
                         for b in list(pg.annots()):
                             if b.info.get("subject", "").split("|")[-1] == mid:
                                 pg.delete_annot(b)
-            if texts:
-                self._rewrite_lines(idx, pg, texts, None)
-            # make sure the text really went (some files draw text in ways that need a stronger cut)
-            left = []
-            for tb in all_texts:
-                for ln in tb["lines"]:
-                    b = ln["bbox"]
-                    cy = (b.y0 + b.y1) / 2
-                    strip = pymupdf.Rect(b.x0 + 0.5, cy - 0.5, b.x1 - 0.5, cy + 0.5)
-                    if pg.get_text("text", clip=strip).strip():
-                        left.append(b)
-            if left:
-                for b in left:
-                    pg.add_redact_annot(b, fill=None)
-                pg.apply_redactions(images=0, graphics=0)
+            if all_texts:            # whatever is left of the chosen text is cut out
+                self._cut_text(pg, all_texts)
         self.mutate(fn, f"Delete {len(items)} object(s) (p.{idx + 1})")
         self.osel = None
         self.objbar_hide()
