@@ -244,7 +244,7 @@ class MainWindow(QMainWindow):
         a("add_text", "Add text", "add_text", lambda: self.tool("text"), None, tip="Click on the page to type new text")
         self.A["add_text"].setCheckable(True)
         a("delete_text", "Delete text", "erase", self.delete_text, None, tip="Remove the selected text")
-        a("redact", "Redact", "redact", self.redact, None, tip="Black out selected text permanently")
+        a("redact", "Redact", "redact", self.redact, None, tip="Cover the selected text for good – in black or white")
         a("insert_image", "Picture", "image", self.add_image, tip="Insert a picture (photo, logo, drawing). Then move / resize it freely")
         a("paste_image", "Paste picture", "paste_image", self.paste_picture, "Ctrl+V",
           tip="Put a copied picture on the page (screenshot, from Word, AutoCAD, a file…) – Ctrl+V")
@@ -1060,8 +1060,20 @@ class MainWindow(QMainWindow):
     def redact(self):
         v = self.need()
         if v and v.has_selection():
-            if QMessageBox.question(self, APP_NAME, "Black out the selected text permanently?") == QMessageBox.Yes:
-                v.delete_selected_text(redact=True)
+            box = QMessageBox(self)
+            box.setWindowTitle(tr("Redact"))
+            box.setIcon(QMessageBox.Question)
+            box.setText(tr("Cover the selected text permanently. The letters under it are removed from the file."))
+            black = box.addButton(tr("■ Black"), QMessageBox.AcceptRole)
+            white = box.addButton(tr("□ White"), QMessageBox.AcceptRole)
+            box.addButton(QMessageBox.Cancel)
+            last = self.store.get("redact_color", "black")
+            box.setDefaultButton(white if last == "white" else black)
+            box.exec()
+            if box.clickedButton() in (black, white):
+                c = "white" if box.clickedButton() is white else "black"
+                self.store.set("redact_color", c)
+                v.delete_selected_text(redact=True, color=(1, 1, 1) if c == "white" else (0, 0, 0))
 
     def _ask_text(self, idx, pt):
         v = self.sender()

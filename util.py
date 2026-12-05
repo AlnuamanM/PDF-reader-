@@ -14,20 +14,16 @@ UPDATE_REPO = "AlnuamanM/DA-PDF-Reader-releases"
 
 # Shown once after the program was updated to this version.
 WHATS_NEW = [
-    "Pictures: side handles stretch one direction; corner handles keep the proportions (Shift = free)",
-    "Turn a picture or table to any angle with the round handle above it (Shift = 15° steps)",
-    "The size in mm shows next to the picture while resizing",
-    "Ctrl+V pastes a copied picture (screenshot, Word, AutoCAD, a file) straight onto the page; Ctrl+C copies a selected picture",
-    "Drag picture files from Windows onto a page to put them exactly there",
-    "Right-click a picture: fit page width, fit whole page, centre on page",
-    "Fixed: moving or turning objects could, rarely, damage the page",
-    "Fixed: in some files a selected text object did not delete; the Delete key now also removes selected text",
+    "Deleting text removes all of it: whatever is left after the delete is cut out too",
+    "Deleting or moving one paragraph never takes letters of other text with it (the program checks, and undoes that step if it would)",
+    "Delete in text selection leaves no white box behind – only the letters go",
+    "Redact: choose black or white (the last choice is remembered)",
 ]
 
 # Shown in Help > About and on the home page. Edit these lines to change the credits.
 CREDITS = {
     "product": "D&A PDF Reader",
-    "version": "3.13",
+    "version": "3.14",
     "name_en": "Al-Nu’man Munther",
     "name_ar": "المهندس المعماري النعمان منذر",
     "title_en": "Architect | Project Manager | Software Developer",
