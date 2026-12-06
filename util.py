@@ -12,6 +12,27 @@ APP_NAME = "D&A PDF reader"
 # Updates are published as GitHub releases in this PUBLIC repository (only the installer, no code).
 UPDATE_REPO = "AlnuamanM/DA-PDF-Reader-releases"
 
+# The program is free software under the GNU AGPL v3 (see LICENSE); this is where its source code lives.
+SOURCE_URL = "https://github.com/AlnuamanM/PDF-reader-"
+LICENSE_NAME = "GNU AGPL v3"
+
+
+def is_store_install():
+    """True when running as the Microsoft Store (MSIX) package. The Store then delivers updates,
+    so the program must not download and run installers itself."""
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        length = ctypes.c_uint32(0)
+        # returns APPMODEL_ERROR_NO_PACKAGE (15700) when the process has no package identity
+        rc = ctypes.windll.kernel32.GetCurrentPackageFullName(ctypes.byref(length), None)
+        return rc != 15700
+    except Exception:  # noqa: BLE001 - older Windows or no kernel32 export
+        import sys
+        return "\\windowsapps\\" in (sys.executable or "").lower()
+
+
 # Shown once after the program was updated to this version.
 WHATS_NEW = [
     "Deleting text removes all of it: whatever is left after the delete is cut out too",

@@ -14,4 +14,8 @@ Run from source: pip install -r requirements.txt ; python main.py
 Files: main.py (window) viewer.py (document view) ribbon.py panels.py home.py dialogs.py printing.py compare.py
        inline.py (direct text editing) fontfiles.py translate.py
        engineering.py (scale/measure/snap) icons.py brand.py util.py
-License note: PyMuPDF is AGPL; selling closed-source needs an Artifex commercial license.
+License: free software under the GNU AGPL v3 (see LICENSE), because it is built on PyMuPDF (AGPL).
+Microsoft Store: every build on GitHub Actions also makes msix_output/DAPDFReader_<version>.msix (artifact
+  DAPDFReader-MSIX). Upload it in Partner Center. Raise "version" in util.py for each Store update.
+  Locally (needs the Windows SDK): py build.py, then py msix\build_msix.py
+  The Store copy does not update itself; the Store delivers its updates.

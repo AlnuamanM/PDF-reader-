@@ -14,7 +14,7 @@ from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtWidgets import (QCheckBox, QDialog, QFrame, QHBoxLayout, QLabel, QMessageBox, QProgressBar, QPushButton,
                                QTextBrowser, QVBoxLayout)
 
-from util import APP_NAME, CREDITS, UPDATE_REPO
+from util import APP_NAME, CREDITS, UPDATE_REPO, is_store_install
 
 ASSET = "DAPDFReader-Setup.exe"
 HEADERS = {"User-Agent": "DA-PDF-Reader-updater", "Accept": "application/vnd.github+json"}
@@ -253,6 +253,13 @@ class Updater:
         self.timer.start(self.INTERVAL_H * 3600 * 1000)
 
     def check(self, silent=False, force=False):
+        if is_store_install():
+            # Microsoft Store copy: the Store installs updates by itself (Store policy forbids self-updating)
+            if not silent:
+                QMessageBox.information(self.win, APP_NAME,
+                                        "This copy comes from the Microsoft Store.\n"
+                                        "Updates are installed automatically by the Store.")
+            return
         if self.thread and self.thread.isRunning():
             return
         if silent:

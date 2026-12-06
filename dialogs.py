@@ -969,7 +969,7 @@ class TranslateDialog(QDialog):
 class AboutDialog(QDialog):
     def __init__(self, parent, logo):
         super().__init__(parent)
-        from util import CREDITS as C
+        from util import CREDITS as C, LICENSE_NAME, SOURCE_URL
         from brand import hidpi_pixmap
         self.setWindowTitle("About " + C["product"])
         self.setMinimumWidth(480)
@@ -994,10 +994,14 @@ class AboutDialog(QDialog):
             f"Contact: <span dir='ltr'>{esc(C['phone'])}</span></p>"
             f"<p style='margin-top:12px; color:#777'>{esc(C['copyright'])}<br>"
             f"<span style='font-size:9pt'>{esc(C['about'])}</span></p>"
+            f"<p style='font-size:9pt; color:#777'>Free software under the {esc(LICENSE_NAME)}. "
+            f"Built with PyMuPDF (Artifex Software, AGPL) and Qt for Python (LGPL).<br>"
+            f"Source code: <a href='{SOURCE_URL}'>{esc(SOURCE_URL)}</a></p>"
             f"</div>")
         c = QLabel(html_)
         c.setWordWrap(True)
-        c.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        c.setTextInteractionFlags(Qt.TextBrowserInteraction)
+        c.setOpenExternalLinks(True)
         c.setAlignment(Qt.AlignCenter)
         c.setLayoutDirection(Qt.LeftToRight)
         lay.addWidget(c)
