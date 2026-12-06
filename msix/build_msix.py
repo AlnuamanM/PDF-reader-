@@ -64,6 +64,12 @@ def main():
         shutil.rmtree(pkg)
     shutil.copytree(exe_dir, pkg)
 
+    # MSIX reserves the name [Content_Types].xml; python-docx ships an unused template folder with one
+    # (at run time it uses templates/default.docx), so leave such files out of the package.
+    for f in pkg.rglob("[[]Content_Types].xml"):
+        print("Leaving out", f.relative_to(pkg))
+        f.unlink()
+
     subprocess.check_call([sys.executable, str(HERE / "make_assets.py"), str(ROOT / "assets" / "app.png"),
                            str(pkg / "Assets")])
 
