@@ -10,8 +10,16 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -r requirements.txt pyinstaller
+      - run: pip install -r requirements.txt pyinstaller pillow
       - run: python build.py
+
+      # Microsoft Store package (MSIX): download it from this run's page and upload it in Partner Center
+      - run: python msix/build_msix.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DAPDFReader-MSIX
+          path: msix_output/*.msix
+          retention-days: 14
 
       # a copy of the installer for 1 day only (it is published as a release below anyway)
       - uses: actions/upload-artifact@v4
