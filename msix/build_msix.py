@@ -64,9 +64,12 @@ def main():
         shutil.rmtree(pkg)
     shutil.copytree(exe_dir, pkg)
 
-    # MSIX reserves the name [Content_Types].xml; python-docx ships an unused template folder with one
-    # (at run time it uses templates/default.docx), so leave such files out of the package.
-    for f in pkg.rglob("[[]Content_Types].xml"):
+    # MSIX reserves the names [Content_Types].xml and _rels/.rels. python-docx ships an unused unzipped
+    # template with both (at run time it uses templates/default.docx), so leave that folder out.
+    for d in [p for p in pkg.rglob("default-docx-template") if p.is_dir()]:
+        print("Leaving out", d.relative_to(pkg))
+        shutil.rmtree(d)
+    for f in [p for p in pkg.rglob("*") if p.is_file() and (p.name == "[Content_Types].xml" or p.parent.name == "_rels")]:
         print("Leaving out", f.relative_to(pkg))
         f.unlink()
     # makeappx rejects some file names, e.g. with '+' ("GMT+1" time-zone files of Tcl, PyMuPDF's optional
