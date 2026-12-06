@@ -17,6 +17,7 @@ subprocess.check_call([
     sys.executable, "-m", "PyInstaller", "--noconsole", "--onedir", "--noconfirm", "--clean",
     "--name", NAME, "--icon", "assets/app.ico",
     "--add-data", f"assets{os.pathsep}assets",
+    "--exclude-module", "tkinter",  # not used; pulled in by a dependency, adds ~900 files
     "main.py",
 ])
 print(f"\nProgram folder: dist{os.sep}{NAME}  (run {NAME}.exe)")

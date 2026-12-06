@@ -69,6 +69,11 @@ def main():
     for f in pkg.rglob("[[]Content_Types].xml"):
         print("Leaving out", f.relative_to(pkg))
         f.unlink()
+    # makeappx rejects some file names, e.g. with '+' ("GMT+1" time-zone files of Tcl, PyMuPDF's optional
+    # layout model). The program uses neither, so they are left out too.
+    for f in [p for p in pkg.rglob("*") if p.is_file() and "+" in p.name]:
+        print("Leaving out", f.relative_to(pkg))
+        f.unlink()
 
     subprocess.check_call([sys.executable, str(HERE / "make_assets.py"), str(ROOT / "assets" / "app.png"),
                            str(pkg / "Assets")])
