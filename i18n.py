@@ -81,7 +81,7 @@ AR = {
     "Count table": "جدول العدّ", "Size…": "الحجم…", "Turn left": "تدوير لليسار", "Turn right": "تدوير لليمين",
     "Mirror": "عكس", "To front": "للأمام", "Opacity": "الشفافية", "Edit table": "تعديل الجدول",
     "Quick tools": "أدوات سريعة", "Sign & stamp": "التوقيع والختم", "Line style": "نمط الخط", "Comments": "الملاحظات",
-    "Line": "الخط", "Start": "البداية", "End": "النهاية", "Fill": "تعبئة", "Apply to selected": "تطبيق على المحدد",
+    "Start": "البداية", "End": "النهاية", "Fill": "تعبئة", "Apply to selected": "تطبيق على المحدد",
     "━━━  Solid": "━━━  متصل", "─ ─ ─  Dashed": "─ ─ ─  متقطع", "·······  Dotted": "·······  منقط",
     "─ · ─  Dash-dot": "─ · ─  شرطة ونقطة", "None": "بدون", "→ Open arrow": "→ سهم مفتوح", "▶ Closed arrow": "▶ سهم مغلق",
     "● Circle": "● دائرة", "■ Square": "■ مربع", "◆ Diamond": "◆ معين", "| Bar": "| خط", "/ Slash": "/ مائل",

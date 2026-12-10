@@ -1,3 +1,4 @@
-PySide6-Essentials>=6.6
-PyMuPDF>=1.24
-pdf2docx>=0.5.8
+# exact versions: every build ships to all users, so a new library release must not slip in untested
+PySide6-Essentials==6.12.1
+PyMuPDF==2.2
+pdf2docx==0.5.13
