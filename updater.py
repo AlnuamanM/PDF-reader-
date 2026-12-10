@@ -34,8 +34,7 @@ def fetch_latest(timeout=10):
     req = urllib.request.Request(url, headers=HEADERS)
     with urllib.request.urlopen(req, timeout=timeout) as r:
         data = json.loads(r.read().decode("utf-8"))
-    asset = next((a for a in data.get("assets", []) if a.get("name", "").lower() == ASSET.lower()), None) \
-        or next((a for a in data.get("assets", []) if a.get("name", "").lower().endswith(".exe")), None)
+    asset = next((a for a in data.get("assets", []) if a.get("name", "").lower() == ASSET.lower()), None)
     if not asset:
         return None
     return {"version": data.get("tag_name", "").lstrip("vV"), "notes": data.get("body") or "",

@@ -10,7 +10,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -r requirements.txt pyinstaller pillow
+      - run: pip install -r requirements.txt pyinstaller==6.22.3 pillow==13.0.0
+      # the checks run before anything is built or published: a failing check stops the update
+      - run: python -m unittest discover tests -v
+        env:
+          QT_QPA_PLATFORM: offscreen
       - run: python build.py
 
       # Microsoft Store package (MSIX): download it from this run's page and upload it in Partner Center

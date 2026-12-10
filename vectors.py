@@ -170,6 +170,9 @@ class PageObjects:
         self.layers = layer_names(doc)
         self.tm = page.transformation_matrix
         self.max_items = max_items
+        self.pno = page.number
+        self.contents = set(page.get_contents())
+        self.remap = {}          # shared form xref -> this page's own copy (made on the first edit)
         res = _Res(doc, page.xref, page)
         state = {"ctm": pymupdf.Matrix(1, 0, 0, 1, 0, 0), "stack": [], "mc": [], "owner": []}
         for xref in page.get_contents():
@@ -470,11 +473,67 @@ def record(objs, kind, i):
 # --------------------------------------------------------------------------
 # editing
 # --------------------------------------------------------------------------
-def _apply(doc, edits):
+class SharedObject(Exception):
+    """The object sits in a drawing part that other pages use too, and it can't be separated safely."""
+
+
+def _uses(doc, x):
+    n = 0
+    for pg in doc:
+        n += sum(1 for t in pg.get_xobjects() if t[0] == x)
+    return n
+
+
+def _point_to(doc, owner, name, old, new):
+    """In owner's resources, make XObject `name` (now `old`) point to `new`. False if it can't be done safely."""
+    t, v = doc.xref_get_key(owner, "Resources")
+    if t == "xref":
+        owner, path = _ref(v), "XObject"
+    elif t == "dict":
+        path = "Resources/XObject"
+    else:
+        return False                    # inherited resources: leave the file alone
+    t, v = doc.xref_get_key(owner, path)
+    if t == "xref":
+        owner, path = _ref(v), ""
+    elif t != "dict":
+        return False
+    key = f"{path}/{name}" if path else name
+    if doc.xref_get_key(owner, key) != ("xref", f"{old} 0 R"):
+        return False
+    doc.xref_set_key(owner, key, f"{new} 0 R")
+    return True
+
+
+def _private(doc, objs, x):
+    """The stream to edit for this page. A drawing part (form) that other places use too is copied first,
+    and this page is pointed at the copy, so the change stays on this page."""
+    if objs is None or x in objs.contents:
+        return x
+    if x in objs.remap:
+        return objs.remap[x]
+    if _uses(doc, x) <= 1:
+        objs.remap[x] = x
+        return x
+    new = doc.get_new_xref()
+    doc.update_object(new, "<<>>")
+    doc.xref_copy(x, new)
+    for xr, name, inv, _ in doc[objs.pno].get_xobjects():
+        if xr != x:
+            continue
+        owner = doc[objs.pno].xref if inv == 0 else _private(doc, objs, inv)
+        if not _point_to(doc, owner, name, x, new):
+            raise SharedObject("This part of the drawing is shared with other pages and can't be changed "
+                               "on this page alone.")
+    objs.remap[x] = new
+    return new
+
+
+def _apply(doc, edits, objs=None):
     """edits: [(stream xref, start, end, replacement bytes)]"""
     by = {}
     for x, a, b, rep in edits:
-        by.setdefault(x, []).append((a, b, rep))
+        by.setdefault(_private(doc, objs, x), []).append((a, b, rep))
     for x, lst in by.items():
         data = bytearray(doc.xref_stream(x))
         done = None
@@ -495,7 +554,7 @@ def delete_objects(doc, objs, items):
         elif kind in ("image", "table", "bt"):
             im = record(objs, kind, i)
             edits.append((im["stream"], im["span"][0], im["span"][1], b""))
-    _apply(doc, edits)
+    _apply(doc, edits, objs)
 
 
 def transform_object(doc, objs, kind, i, d_page, gs=None):
@@ -509,7 +568,7 @@ def transform_object(doc, objs, kind, i, d_page, gs=None):
     cm = " ".join(_num(v) for v in (M.a, M.b, M.c, M.d, M.e, M.f)).encode()
     g = (b"/" + gs.encode() + b" gs ") if gs else b""
     rep = b"q " + g + cm + b" cm /" + im["name"].encode("latin-1") + b" Do Q"
-    _apply(doc, [(im["stream"], im["span"][0], im["span"][1], rep)])
+    _apply(doc, [(im["stream"], im["span"][0], im["span"][1], rep)], objs)
 
 
 def _transform_edit(objs, kind, i, d_page):
@@ -536,7 +595,7 @@ def transform_many(doc, objs, changes):
     for kind, i, d in changes:
         e = _transform_edit(objs, kind, i, d)
         if e:
-            by.setdefault(e[0], []).append(e)
+            by.setdefault(_private(doc, objs, e[0]), []).append(e)
     for x, lst in by.items():
         data = bytearray(doc.xref_stream(x))
         done = None
@@ -561,7 +620,7 @@ def set_opacity(doc, page, objs, kind, i, alpha):
     """Draw an image / table half transparent etc. Only for objects drawn directly by the page."""
     im = record(objs, kind, i)
     name = f"DAgs{int(round(alpha * 100))}"
-    owner = page.xref if im.get("top") else im["stream"]
+    owner = page.xref if im.get("top") else _private(doc, objs, im["stream"])
     gsdict = f"<</Type/ExtGState/ca {alpha:.2f}/CA {alpha:.2f}>>"
     try:
         target, key = owner, "Resources"
@@ -609,8 +668,8 @@ def move_image(doc, objs, i, new_rect_page, kind="image"):
 
 def delete_layer(doc, page_objs_list, ocg):
     """Remove everything that belongs to layer `ocg` on the given pages, then remove the layer itself."""
+    edits = []                  # all pages together: a form shared by several pages is cut once, not once per page
     for objs in page_objs_list:
-        edits = []
         for p in objs.paths:
             if p["layer"] == ocg:
                 edits.append((p["stream"], p["op"][0], p["op"][1], b"n"))
@@ -623,7 +682,7 @@ def delete_layer(doc, page_objs_list, ocg):
         for f in objs.forms:
             if f["layer"] == ocg:
                 edits.append((f["stream"], f["span"][0], f["span"][1], b""))
-        _apply(doc, edits)
+    _apply(doc, edits)
     # take the layer out of the layer list
     try:
         cat = doc.pdf_catalog()

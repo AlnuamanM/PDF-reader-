@@ -20,7 +20,7 @@ from icons import make_icon
 from panels import (BookmarkPanel, HistoryPanel, LayerPanel, MarkupsPanel, SearchPanel, ThumbPanel)
 from ribbon import Ribbon
 from i18n import tr
-from util import APP_NAME, CREDITS, WHATS_NEW, Store, parse_pages
+from util import APP_NAME, CREDITS, WHATS_NEW, Store, parse_pages, prune_thumbs
 from viewer import Viewer
 
 TOOLS = ["select", "objects", "hand", "note", "text", "pen", "pen_hl", "line", "arrow", "rect", "ellipse", "count", "print_area",
@@ -832,8 +832,7 @@ class MainWindow(QMainWindow):
         if not f:
             return False
         if copy:
-            with v._base_rotation():
-                v.doc.save(f, garbage=3, deflate=True)
+            v.write_to(f)
             self.statusBar().showMessage(f"Saved a copy: {f}", 6000)
             return True
         v.save(f)
@@ -957,6 +956,8 @@ class MainWindow(QMainWindow):
 
         def failed(msg):
             prog.close()
+            if os.path.exists(src):
+                os.remove(src)          # never leave a (decrypted) copy in Temp
             QMessageBox.warning(self, APP_NAME, f"Conversion failed:\n{msg}")
         th.done.connect(done)
         th.failed.connect(failed)
@@ -1562,6 +1563,7 @@ def main():
     w.showMaximized()
     QTimer.singleShot(800, w.whats_new)
     QTimer.singleShot(5000, lambda: w.updater.check(silent=True))
+    QTimer.singleShot(20000, prune_thumbs)
     for arg in sys.argv[1:]:
         if arg.lower().endswith(".pdf") and os.path.isfile(arg):
             w.open_path(arg)

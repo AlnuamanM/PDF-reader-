@@ -35,16 +35,19 @@ def is_store_install():
 
 # Shown once after the program was updated to this version.
 WHATS_NEW = [
-    "Deleting text removes all of it: whatever is left after the delete is cut out too",
-    "Deleting or moving one paragraph never takes letters of other text with it (the program checks, and undoes that step if it would)",
-    "Delete in text selection leaves no white box behind – only the letters go",
-    "Redact: choose black or white (the last choice is remembered)",
+    "Password-protected PDFs keep their password when saved (before, saving removed it)",
+    "Deleting or moving a line inside a part shared by several pages (like a title block) now changes this page only",
+    "Delete layer no longer damages drawings whose parts are shared between pages",
+    "Deleting or moving text on busy drawings is much faster (seconds instead of half a minute)",
+    "Opening 'Select objects' on drawings with thousands of texts is faster",
+    "Settings are saved safely, so a crash or power cut can't wipe them",
+    "Small fixes and clean-up",
 ]
 
 # Shown in Help > About and on the home page. Edit these lines to change the credits.
 CREDITS = {
     "product": "D&A PDF Reader",
-    "version": "3.14",
+    "version": "3.15",
     "name_en": "Al-Nu’man Munther",
     "name_ar": "المهندس المعماري النعمان منذر",
     "title_en": "Architect | Project Manager | Software Developer",
@@ -182,9 +185,22 @@ class Store:
         return folders
 
     def save(self):
-        try:
-            self.path.write_text(json.dumps(self.data), encoding="utf-8")
+        try:      # write a new file, then swap: a crash never leaves half a settings file
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.data), encoding="utf-8")
+            os.replace(tmp, self.path)
         except Exception:
+            pass
+
+
+def prune_thumbs(days=60):
+    """Previews are made again when needed; old ones (of files changed or gone since) are removed."""
+    limit = time.time() - days * 86400
+    for f in sub_dir("thumbs").glob("*.png"):
+        try:
+            if f.stat().st_mtime < limit:
+                f.unlink()
+        except OSError:
             pass
 
 

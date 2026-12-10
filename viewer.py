@@ -252,7 +252,8 @@ class Viewer(QScrollArea):
     def load(self, path, password=None):
         data = Path(path).read_bytes()          # in memory: never locks the file on disk
         doc = pymupdf.open(stream=data, filetype="pdf")
-        if doc.needs_pass:
+        locked = bool(doc.needs_pass)
+        if locked:
             while not doc.authenticate(password or ""):
                 pw, ok = QInputDialog.getText(self, APP_NAME, "This file is password protected.\nPassword:",
                                               QLineEdit.Password)
@@ -262,6 +263,7 @@ class Viewer(QScrollArea):
                 password = pw
         self.close_doc()
         self.doc, self.path = doc, path
+        self.password = (password or "") if locked else None      # saved files keep their password
         self.undo, self.redo, self.undo_bytes = [], [], 0
         self.hist, self.pos, self.hist_off = [], 0, 0
         self.modified = False
@@ -364,6 +366,10 @@ class Viewer(QScrollArea):
         try:
             with self._base_rotation():
                 fn(self.doc)
+        except vectors.SharedObject as ex:
+            self._restore(snap, anchor)
+            self.message.emit(str(ex))
+            return
         except Exception:
             self._restore(snap, anchor)
             raise
@@ -443,12 +449,24 @@ class Viewer(QScrollArea):
         while self.pos < target and self.can_redo():
             self.redo_step()
 
+    def write_to(self, path):
+        """Write the document; a file that had a password keeps it (AES-256, same password)."""
+        enc = {}
+        if getattr(self, "password", None) is not None:
+            enc = dict(encryption=pymupdf.PDF_ENCRYPT_AES_256, user_pw=self.password, owner_pw=self.password)
+        with self._base_rotation():
+            self.doc.save(path, garbage=3, deflate=True, **enc)
+
     def save(self, path=None):
         path = path or self.path
         tmp = path + ".tmp"
-        with self._base_rotation():
-            self.doc.save(tmp, garbage=3, deflate=True)
-        os.replace(tmp, path)
+        try:
+            self.write_to(tmp)
+            os.replace(tmp, path)
+        except Exception:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+            raise
         self.path = path
         self.modified = False
         self.stateChanged.emit()
@@ -843,12 +861,6 @@ class Viewer(QScrollArea):
                 self.edit_text_block(idx, one[1])
             elif one and one[0] == "annot":
                 self.open_note(idx, one[1])
-
-    def word_at(self, idx, pt, tol=2.0):
-        for n, w in enumerate(self.words(idx)):
-            if w[0] - tol <= pt.x() <= w[2] + tol and w[1] - tol <= pt.y() <= w[3] + tol:
-                return n
-        return None
 
     def select_word_at(self, idx, pt):
         """Double-click: the word under the mouse (letters between spaces)."""
@@ -1293,11 +1305,6 @@ class Viewer(QScrollArea):
         ch = self.chars(self.sel[0])
         return any(not ch[i][4].isspace() for i in self._sel_indices(self.sel[0]))
 
-    def selected_words(self, idx):
-        """Words touched by the selection (used to find neighbours when editing)."""
-        rects = self.selection_rects(view=True)[1] if self.sel and self.sel[0] == idx else []
-        return [w for w in self.words(idx) if any(pymupdf.Rect(w[:4]).intersects(r) for r in rects)]
-
     def selected_text(self):
         if not self.sel:
             return ""
@@ -1629,7 +1636,7 @@ class Viewer(QScrollArea):
         self.mutate(fn, f"Signature / stamp / image (p.{idx + 1})")
         if not keep:     # select it, so it can be moved and resized right away
             self.set_tool("objects")
-            self.select_image_at(idx, rect)
+            self.select_item_near(idx, "image", rect)
         for w in self.pages:
             w.update()
 
@@ -1727,40 +1734,6 @@ class Viewer(QScrollArea):
         def style_and_fill(pg):
             return self._span_style(pg, un_union)
 
-        def _unused(pg):
-            size, color, bold, italic, family = 11.0, (0, 0, 0), False, False, "sans-serif"
-            got = False
-            for b in pg.get_text("dict", clip=un_union).get("blocks", []):
-                for ln in b.get("lines", []):
-                    for sp in ln["spans"]:
-                        if not got and sp["text"].strip():
-                            got = True
-                            size = max(4.0, round(sp["size"], 1))
-                            c = sp["color"]
-                            color = (((c >> 16) & 255) / 255, ((c >> 8) & 255) / 255, (c & 255) / 255)
-                            f = sp["flags"]
-                            bold = bool(f & 16) or "bold" in sp["font"].lower()
-                            italic = bool(f & 2) or "italic" in sp["font"].lower()
-                            fn = sp["font"].lower()
-                        if any(k in fn for k in ("helv", "arial", "sans", "calibri", "verdana", "tahoma", "segoe")):
-                            family = "sans-serif"
-                        elif any(k in fn for k in ("cour", "mono", "consol")):
-                            family = "monospace"
-                        elif any(k in fn for k in ("times", "serif", "roman", "georgia", "cambria")):
-                            family = "serif"
-                        else:
-                            family = "monospace" if f & 8 else ("serif" if f & 4 else "sans-serif")
-            fill = (1, 1, 1)
-            if pg.rotation == 0:  # match the paper colour (e.g. coloured table cells)
-                try:
-                    x = max(pg.mediabox.x0, un_union.x0 - 1)
-                    y = max(pg.mediabox.y0, un_union.y0 - 1)
-                    px = pg.get_pixmap(clip=pymupdf.Rect(x, y, x + 2, y + 2), alpha=False).pixel(0, 0)
-                    fill = tuple(v / 255 for v in px[:3])
-                except Exception:
-                    pass
-            return size, color, bold, italic, family, fill
-
         # style is read before the change; the box is computed in screen orientation
         box_holder = {}
 
@@ -1795,27 +1768,11 @@ class Viewer(QScrollArea):
     @staticmethod
     def _span_style(pg, un_union):
         size, color, bold, italic, family = 11.0, (0, 0, 0), False, False, "sans-serif"
-        got = False
-        for b in pg.get_text("dict", clip=un_union).get("blocks", []):
-            for ln in b.get("lines", []):
-                for sp in ln["spans"]:
-                    if not got and sp["text"].strip():
-                        got = True
-                        size = max(4.0, round(sp["size"], 1))
-                        c = sp["color"]
-                        color = (((c >> 16) & 255) / 255, ((c >> 8) & 255) / 255, (c & 255) / 255)
-                        f = sp["flags"]
-                        bold = bool(f & 16) or "bold" in sp["font"].lower()
-                        italic = bool(f & 2) or "italic" in sp["font"].lower()
-                        fn = sp["font"].lower()
-                        if any(k in fn for k in ("helv", "arial", "sans", "calibri", "verdana", "tahoma", "segoe")):
-                            family = "sans-serif"
-                        elif any(k in fn for k in ("cour", "mono", "consol")):
-                            family = "monospace"
-                        elif any(k in fn for k in ("times", "serif", "roman", "georgia", "cambria")):
-                            family = "serif"
-                        else:
-                            family = "monospace" if f & 8 else ("serif" if f & 4 else "sans-serif")
+        sp = next((sp for b in pg.get_text("dict", clip=un_union).get("blocks", []) for ln in b.get("lines", [])
+                   for sp in ln["spans"] if sp["text"].strip()), None)
+        if sp:
+            lk = Viewer._span_look(sp)
+            size, color, bold, italic, family = lk["size"], lk["color"], lk["bold"], lk["italic"], lk["family"]
         fill = (1, 1, 1)
         if pg.rotation == 0:  # match the paper colour (e.g. coloured table cells)
             try:
@@ -2266,14 +2223,6 @@ class Viewer(QScrollArea):
                 best = info["xref"]
         return best
 
-    def _annot(self, idx, xref):
-        for info in self.annots_info(idx):
-            if info["xref"] == xref:
-                return info
-        return None
-
-    # -- selection helpers --
-    # -- text (paragraphs) as objects --
     @staticmethod
     def _span_look(sp):
         c = sp["color"]
@@ -2322,15 +2271,13 @@ class Viewer(QScrollArea):
                 lines = [l for l in lines if not any(t.contains(pymupdf.Point((l["bbox"].x0 + l["bbox"].x1) / 2,
                                                                               (l["bbox"].y0 + l["bbox"].y1) / 2))
                                                      for t in tabs)]
-            groups = []
+            groups, by_block = [], {}
             for ln in sorted(lines, key=lambda l: (l["bbox"].y0, l["bbox"].x0)):
                 r = ln["bbox"]
                 h = max(1.0, r.height)
                 home = None
-                for g in groups:
+                for g in by_block.get(ln["block"], ()):
                     last = g["lines"][-1]["bbox"]
-                    if g["block"] != ln["block"]:
-                        continue
                     gap = r.y0 - last.y1
                     overlap = min(r.x1, last.x1) - max(r.x0, last.x0)
                     if -0.5 * h <= gap <= 0.8 * h and (overlap > 0 or abs(r.x0 - last.x0) < 3 or abs(r.x1 - last.x1) < 3):
@@ -2338,6 +2285,7 @@ class Viewer(QScrollArea):
                         break
                 if home is None:
                     groups.append({"block": ln["block"], "lines": [ln]})
+                    by_block.setdefault(ln["block"], []).append(groups[-1])
                 else:
                     home["lines"].append(ln)
             self._native_text(idx, groups)
@@ -2441,10 +2389,6 @@ class Viewer(QScrollArea):
         if s and s["page"] == idx and len(s["items"]) == 1 and s["items"][0][0] in kinds:
             return s["items"][0]
         return None
-
-    def _single_image(self, idx):
-        it = self._single(idx, ("image",))
-        return it[1] if it else None
 
     def _can_resize(self, idx, item):
         if item[0] in ("image", "table"):
@@ -3133,9 +3077,6 @@ class Viewer(QScrollArea):
                 new = pymupdf.Rect(new.x0, H - m - h, new.x1, H - m)
         self.set_item_rect(idx, item, new, vr)
 
-    def select_image_at(self, idx, view_rect):
-        self.select_item_near(idx, "image", view_rect)
-
     def _keep_tool(self):
         if self.tool != "objects":
             self.set_tool("objects")
@@ -3147,12 +3088,16 @@ class Viewer(QScrollArea):
             words = [pymupdf.Rect(w[:4]) for w in pg.get_text("words")]
         except Exception:
             return [True] * len(lines)
+        grid = {}                      # words by height band, so a big drawing stays fast
+        for w in words:
+            for k in range(int(w.y0 // 10), int(w.y1 // 10) + 1):
+                grid.setdefault(k, []).append(w)
         out = []
         for ln in lines:
             b = ln["bbox"]
             cy = (b.y0 + b.y1) / 2
             strip = pymupdf.Rect(b.x0 + 0.5, cy - 0.6, b.x1 - 0.5, cy + 0.6)
-            out.append(any(w.intersects(strip) for w in words))
+            out.append(any(w.intersects(strip) for w in grid.get(int(cy // 10), ())))
         return out
 
     def _guarded(self, doc, idx, o, action, records, protect):
@@ -3168,6 +3113,9 @@ class Viewer(QScrollArea):
         if any(b and not a for b, a in zip(before, after)):
             for x, data in saved.items():
                 doc.update_stream(x, data)
+            for old, new in o.remap.items():       # page's own copies of shared parts: back to the original
+                if new != old:
+                    doc.xref_copy(old, new)
             return False
         return True
 
@@ -3298,12 +3246,6 @@ class Viewer(QScrollArea):
         self.mutate(fn, f"Resize picture (p.{idx + 1})")
         self._keep_tool()
         self.select_item_near(idx, kind, view_rect)
-
-    def set_image_rect(self, idx, i, view_rect):
-        self.set_item_rect(idx, ("image", i), view_rect)
-
-    def image_view_rect(self, idx, i):
-        return self._to_view(idx, self.objects(idx).images[i]["rect"])
 
     def rotate_item(self, idx, item, degrees):
         """Turn a picture or table around its centre (any angle)."""
