@@ -250,7 +250,7 @@ class PageObjects:
                          pymupdf.Point(x + w, y + h) * M, pymupdf.Point(x, y + h) * M]
                     segs += [(c[0], c[1]), (c[1], c[2]), (c[2], c[3]), (c[3], c[0])]
                     path_pts += c
-                    cur = c[0]
+                    cur = st["sub"] = c[0]          # "re" starts its own closed subpath
             elif op in PAINT or op == b"n":
                 if op != b"n" and path_pts and len(self.paths) < self.max_items:
                     r = pymupdf.Rect(path_pts[0], path_pts[0])

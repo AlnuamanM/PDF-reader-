@@ -65,6 +65,19 @@ class Edits(unittest.TestCase):
         self.assertEqual(vectors._num(-1e-9), "0")
 
 
+    def test_close_after_rectangle_draws_no_extra_line(self):
+        d = pymupdf.open()
+        pg = d.new_page()
+        sh = pg.new_shape()
+        sh.draw_circle((100, 100), 20)
+        sh.draw_rect(pymupdf.Rect(300, 300, 400, 350))
+        sh.finish(closePath=True)          # writes "h" after the rectangle
+        sh.commit()
+        o = vectors.PageObjects(d, pg)
+        longest = max(abs(a - b) for p in o.paths for a, b in p["segs"])
+        self.assertLess(longest, 110)
+
+
 class Viewer(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
