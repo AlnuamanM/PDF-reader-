@@ -35,19 +35,16 @@ def is_store_install():
 
 # Shown once after the program was updated to this version.
 WHATS_NEW = [
-    "Password-protected PDFs keep their password when saved (before, saving removed it)",
-    "Deleting or moving a line inside a part shared by several pages (like a title block) now changes this page only",
-    "Delete layer no longer damages drawings whose parts are shared between pages",
-    "Deleting or moving text on busy drawings is much faster (seconds instead of half a minute)",
-    "Opening 'Select objects' on drawings with thousands of texts is faster",
-    "Settings are saved safely, so a crash or power cut can't wipe them",
-    "Small fixes and clean-up",
+    "PDF to AutoCAD: export pages as a DXF drawing – lines, curves, fills, text and pictures, on their CAD layers, at real size when the page has a scale",
+    "Export to Excel: measurements, counts and comments in one workbook with totals (quantity take-off)",
+    "Revision clouds: draw a cloud around a change and type the comment right away",
+    "Review stamps: Approved, Approved as noted, Revise & resubmit, Rejected, For information – in English and Arabic, with the date and your name",
 ]
 
 # Shown in Help > About and on the home page. Edit these lines to change the credits.
 CREDITS = {
     "product": "D&A PDF Reader",
-    "version": "3.15",
+    "version": "3.16",
     "name_en": "Al-Nu’man Munther",
     "name_ar": "المهندس المعماري النعمان منذر",
     "title_en": "Architect | Project Manager | Software Developer",

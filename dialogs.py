@@ -705,6 +705,21 @@ class StampLibrary(QDialog):
         super().accept()
 
 
+REVIEW_STAMPS = [("approved", "APPROVED", "معتمد", "#1E7B34"),
+                 ("noted", "APPROVED AS NOTED", "معتمد مع الملاحظات", "#1A5FB4"),
+                 ("revise", "REVISE & RESUBMIT", "يعدَّل ويعاد تقديمه", "#C66A00"),
+                 ("rejected", "REJECTED", "مرفوض", "#B00020"),
+                 ("info", "FOR INFORMATION", "للاطلاع", "#555555")]
+
+
+def review_stamp_png(key, name=""):
+    """A review stamp: decision in English and Arabic, then the date and the reviewer."""
+    _, en, ar_, col = next(s for s in REVIEW_STAMPS if s[0] == key)
+    last = datetime.date.today().strftime("%d/%m/%Y") + (f"  ·  {name}" if name else "")
+    img = render_stamp([en, ar_, last], QColor(col), border=True)
+    return png_bytes(img), img.width() / img.height()
+
+
 def date_stamp_png():
     """Today's date as a ready stamp."""
     img = render_stamp([datetime.date.today().strftime("%d/%m/%Y")], QColor("#1A1A1A"), border=True)

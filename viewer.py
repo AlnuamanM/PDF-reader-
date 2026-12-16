@@ -90,7 +90,7 @@ def dash_array(kind, width):
     return [max(1, int(round(v * k))) for v in pat]
 
 
-DRAG_TOOLS = {"rect", "ellipse", "line", "arrow", "calib", "print_area", "table"}
+DRAG_TOOLS = {"rect", "cloud", "ellipse", "line", "arrow", "calib", "print_area", "table"}
 POLY_TOOLS = {"len", "area"}
 FREE_TOOLS = {"pen", "pen_hl"}
 CLICK_TOOLS = {"note", "text"}
@@ -1054,7 +1054,7 @@ class Viewer(QScrollArea):
             p.setBrush(QColor(26, 115, 232, 30))
             p.drawRect(QRectF(S(pts[0]), S(pts[1])).normalized())
             return
-        if kind in ("rect", "ellipse", "image"):
+        if kind in ("rect", "cloud", "ellipse", "image"):
             r = QRectF(S(pts[0]), S(pts[1])).normalized()
             if kind == "image":
                 pen = QPen(QColor("#00A86B"), 1.5, Qt.DashLine)
@@ -1529,7 +1529,9 @@ class Viewer(QScrollArea):
         o = self.opts()
         col, width = tuple(o["color"]), float(o["width"])
         up = self._unrot(idx, [p0, p1])
-        names = {"rect": "Rectangle", "ellipse": "Ellipse", "line": "Line", "arrow": "Arrow"}
+        names = {"rect": "Rectangle", "cloud": "Revision cloud", "ellipse": "Ellipse", "line": "Line", "arrow": "Arrow"}
+        if kind == "cloud":           # revision clouds: red unless a colour was picked on purpose
+            col = tuple(o.get("cloud_color", (0.85, 0.1, 0.1)))
 
         dash = dash_array(o.get("dash", "solid"), width)
         fill = tuple(o["fill"]) if o.get("fill_on") and o.get("fill") else None
@@ -1540,21 +1542,29 @@ class Viewer(QScrollArea):
 
         def fn(doc):
             pg = doc[idx]
-            if kind in ("rect", "ellipse"):
+            if kind in ("rect", "cloud", "ellipse"):
                 r = pymupdf.Rect(up[0], up[1]).normalize()
-                a = pg.add_rect_annot(r) if kind == "rect" else pg.add_circle_annot(r)
-                a.set_colors(stroke=col, fill=fill)
+                a = pg.add_circle_annot(r) if kind == "ellipse" else pg.add_rect_annot(r)
+                a.set_colors(stroke=col, fill=None if kind == "cloud" else fill)
             else:
                 a = pg.add_line_annot(up[0], up[1])
                 a.set_colors(stroke=col, fill=col if end in CLOSED_ENDS or start in CLOSED_ENDS else None)
                 if start or end:
                     a.set_line_ends(start, end)
-            a.set_border(width=width, dashes=dash)
+            if kind == "cloud":
+                a.set_border(width=max(width, 1.5), clouds=2)
+                a.set_info(title=APP_NAME, subject="Revision cloud")
+            else:
+                a.set_border(width=width, dashes=dash)
+                a.set_info(title=APP_NAME)
             if opacity < 1:
                 a.set_opacity(opacity)
-            a.set_info(title=APP_NAME)
             a.update()
+            made.append(a.xref)
+        made = []
         self.mutate(fn, f"{names[kind]} (p.{idx + 1})")
+        if kind == "cloud" and made:       # say what changed, right away
+            self.open_note(idx, made[0])
 
     def commit_pen(self, idx, pts, highlighter):
         o = self.opts()

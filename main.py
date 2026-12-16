@@ -23,7 +23,7 @@ from i18n import tr
 from util import APP_NAME, CREDITS, WHATS_NEW, Store, parse_pages, prune_thumbs
 from viewer import Viewer
 
-TOOLS = ["select", "objects", "hand", "note", "text", "pen", "pen_hl", "line", "arrow", "rect", "ellipse", "count", "print_area",
+TOOLS = ["select", "objects", "hand", "note", "text", "pen", "pen_hl", "line", "arrow", "rect", "cloud", "ellipse", "count", "print_area",
          "len", "area", "calib"]
 
 
@@ -256,6 +256,7 @@ class MainWindow(QMainWindow):
         for n, t, i in (("select", "Select", "select"), ("objects", "Select objects", "objects"), ("hand", "Hand", "hand"), ("note", "Note", "note"),
                         ("pen", "Pen", "pen"), ("pen_hl", "Highlighter", "pen_hl"), ("line", "Line", "line"),
                         ("arrow", "Arrow", "arrow"), ("rect", "Rectangle", "rect"), ("ellipse", "Ellipse", "ellipse"),
+                        ("cloud", "Revision cloud", "cloud"),
                         ("len", "Length", "measure"), ("area", "Area", "area"), ("calib", "Calibrate", "calibrate"),
                         ("count", "Count", "count"), ("print_area", "Print area", "print_area")):
             x = a("t_" + n, t, i, lambda n=n: self.tool(n), None, True)
@@ -277,6 +278,17 @@ class MainWindow(QMainWindow):
         # sign & stamp
         a("signature", "Signature / stamp", "signature", self.stamp_library)
         a("date_stamp", "Date stamp", "date", self.date_stamp)
+        a("review", "Review stamp", "review", tip="Approved / revise / rejected – with today's date and your name")
+        rm = QMenu(self)
+        for key, en, ar_, col in dialogs.REVIEW_STAMPS:
+            rm.addAction(f"{en} – {ar_}", lambda *_, k=key: self.review_stamp(k))
+        rm.addSeparator()
+        rm.addAction(tr("Reviewer name…"), lambda: self.reviewer_name(ask=True))
+        self.A["review"].setMenu(rm)
+        a("to_dxf", "PDF to AutoCAD", "dxf", self.to_dxf, tip="Lines, text and layers as an AutoCAD drawing (DXF), "
+                                                              "at real size when the page has a scale")
+        a("takeoff", "Export to Excel", "xlsx", self.export_takeoff,
+          tip="Measurements, counts and comments as an Excel workbook (quantities)")
         # measure
         a("ratio", "Set scale", "ratio_icon" if False else "measure", self.set_ratio)
         a("markups_csv", "Export CSV", "csv", self.markups.export_csv)
@@ -331,7 +343,7 @@ class MainWindow(QMainWindow):
         t.group("Save", A["save"], (A["saveas"], A["savecopy"]))
         t.group("Print", A["print"], (A["print_page"], A["print_view"], A["t_print_area"]),
                 (A["print_scale"], A["print_poster"], A["print_nup"]))
-        t.group("Export", (A["word"], A["images"], A["text_extract"]), (A["print_pdf"],))
+        t.group("Export", A["to_dxf"], (A["word"], A["images"], A["text_extract"]), (A["print_pdf"], A["takeoff"]))
         t.group("Convert", A["images_pdf"], (A["split"], A["merge"]))
         t.group("Info", (A["props"], A["shortcuts"], A["about"]), (A["update"], A["close"], A["exit"]))
 
@@ -360,7 +372,8 @@ class MainWindow(QMainWindow):
         t.group("Text markup", A["highlight"], (A["underline"], A["strike"], A["hlnote"]))
         t.group("Draw", A["t_pen"], A["t_pen_hl"], (A["t_line"], A["t_arrow"]), (A["t_rect"], A["t_ellipse"]))
         t.group("Line style", self._style_widget())
-        t.group("Comments", A["t_note"], (A["show_mk"], A["t_objects"]))
+        t.group("Review", A["t_cloud"], A["review"])
+        t.group("Comments", A["t_note"], (A["show_mk"], A["t_objects"], A["takeoff"]))
 
         t = r.add("Pages")
         t.group("Organise", A["del_pages"], A["extract"], (A["ins_blank"], A["ins_pdf"]))
@@ -373,7 +386,7 @@ class MainWindow(QMainWindow):
         t.group("Scale", A["t_calib"], A["ratio"], self._scale_widget())
         t.group("Measure", A["t_len"], A["t_area"], (A["snap"],))
         t.group("Count", A["t_count"], self._count_widget(), (A["count_legend"],))
-        t.group("Results", A["show_mk"], (A["markups_csv"],))
+        t.group("Results", A["show_mk"], A["takeoff"], (A["markups_csv"],))
         t.group("Revisions", A["compare"])
 
         t = r.add("View")
@@ -1437,6 +1450,84 @@ class MainWindow(QMainWindow):
         elif r == dialogs.TranslateDialog.NOTE and d.result:
             idx, rects = v.selection_rects(view=True)
             v.add_note(idx, QPointF(rects[0].x0, rects[0].y0), d.result)
+
+    def reviewer_name(self, ask=False):
+        name = self.store.get("reviewer", "")
+        if ask or not name:
+            name, ok = QInputDialog.getText(self, tr("Review stamp"), tr("Your name on review stamps:"),
+                                            text=name or os.environ.get("USERNAME", ""))
+            if not ok:
+                return None
+            self.store.set("reviewer", name.strip())
+        return self.store.get("reviewer", "")
+
+    def review_stamp(self, key):
+        v = self.need()
+        name = self.reviewer_name() if v else None
+        if v and name is not None:
+            v.begin_place_image(*dialogs.review_stamp_png(key, name))
+
+    def to_dxf(self):
+        v = self.need()
+        if not v:
+            return
+        import cad_export
+        pages = [v.current_page()]
+        if len(v.doc) > 1:
+            b = QMessageBox(self)
+            b.setWindowTitle(tr("PDF to AutoCAD"))
+            b.setText(tr("Which pages?"))
+            one = b.addButton(tr("This page"), QMessageBox.AcceptRole)
+            every = b.addButton(tr("All pages"), QMessageBox.AcceptRole)
+            b.addButton(QMessageBox.Cancel)
+            b.exec()
+            if b.clickedButton() not in (one, every):
+                return
+            if b.clickedButton() is every:
+                pages = list(range(len(v.doc)))
+        base = (v.path or "drawing").rsplit(".", 1)[0] + ".dxf"
+        f, _ = QFileDialog.getSaveFileName(self, tr("PDF to AutoCAD"), base, "AutoCAD DXF (*.dxf)")
+        if not f:
+            return
+        scaled = all(v.scales.get(p) or v.scale_default for p in pages)
+
+        def mm(p):
+            return v.scale_for(p) or eng.PT_MM          # real millimetres per point, or paper millimetres
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            n = cad_export.export_dxf(v.doc, pages, f, mm)
+        except Exception as ex:  # noqa: BLE001 - shown to the user
+            QApplication.restoreOverrideCursor()
+            QMessageBox.warning(self, APP_NAME, f"{tr('Could not export')}:\n{ex}")
+            return
+        QApplication.restoreOverrideCursor()
+        size = tr("at real size (millimetres) using the page scale") if scaled else \
+            tr("at paper size in millimetres – set the scale first (Measure tab) to get real sizes")
+        QMessageBox.information(self, APP_NAME, f"{tr('Saved')} {f}\n\n"
+                                f"{n['lines']} {tr('lines')}, {n['texts']} {tr('texts')}, {n['fills']} {tr('fills')}, "
+                                f"{n['pictures']} {tr('pictures')}\n{size}")
+
+    def export_takeoff(self):
+        v = self.need()
+        if not v:
+            return
+        items = v.list_markups()
+        if not items:
+            QMessageBox.information(self, APP_NAME, tr("There are no measurements, counts or comments to export."))
+            return
+        import takeoff
+        base = (v.path or "takeoff").rsplit(".", 1)[0] + "_quantities.xlsx"
+        f, _ = QFileDialog.getSaveFileName(self, tr("Export to Excel"), base, "Excel (*.xlsx)")
+        if not f:
+            return
+        try:
+            n = takeoff.export_xlsx(items, v.unit, f, os.path.basename(v.path or ""))
+        except Exception as ex:  # noqa: BLE001 - e.g. the file is open in Excel
+            QMessageBox.warning(self, APP_NAME, f"{tr('Could not export')}:\n{ex}")
+            return
+        self.statusBar().showMessage(f"{tr('Saved')} {f}  ({n['measurements']} / {n['counts']} / {n['comments']})", 8000)
+        if hasattr(os, "startfile"):
+            os.startfile(f)
 
     def date_stamp(self):
         v = self.need()

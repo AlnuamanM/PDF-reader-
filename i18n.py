@@ -119,6 +119,20 @@ AR = {
     "Copy picture": "نسخ الصورة", "Picture copied – Ctrl+V puts a copy on the page.": "تم نسخ الصورة – Ctrl+V يضع نسخة على الصفحة.",
     "Cover the selected text permanently. The letters under it are removed from the file.": "تغطية النص المحدد نهائياً. الحروف تحته تُحذف من الملف.",
     "■ Black": "■ أسود", "□ White": "□ أبيض", "Cover the selected text for good – in black or white": "تعتيم النص المحدد نهائياً – بالأسود أو الأبيض",
+    "Revision cloud": "غيمة مراجعة", "Review stamp": "ختم مراجعة", "Reviewer name…": "اسم المراجع…",
+    "Your name on review stamps:": "اسمك على أختام المراجعة:", "Review": "مراجعة",
+    "Approved / revise / rejected – with today's date and your name": "معتمد / يعدَّل / مرفوض – مع تاريخ اليوم واسمك",
+    "PDF to AutoCAD": "PDF إلى أوتوكاد", "Which pages?": "أي صفحات؟", "This page": "هذه الصفحة", "All pages": "كل الصفحات",
+    "Lines, text and layers as an AutoCAD drawing (DXF), at real size when the page has a scale":
+        "الخطوط والنصوص والطبقات كملف أوتوكاد (DXF)، بالأبعاد الحقيقية عند ضبط المقياس",
+    "Export to Excel": "تصدير إلى Excel", "Measurements, counts and comments as an Excel workbook (quantities)":
+        "القياسات والعدّ والملاحظات في ملف Excel (جدول كميات)",
+    "Measurements, counts and comments as an Excel workbook": "القياسات والعدّ والملاحظات في ملف Excel",
+    "There are no measurements, counts or comments to export.": "لا توجد قياسات أو عدّ أو ملاحظات لتصديرها.",
+    "Could not export": "تعذّر التصدير", "Saved": "تم الحفظ", "lines": "خط", "texts": "نص", "fills": "تعبئة", "pictures": "صورة",
+    "at real size (millimetres) using the page scale": "بالأبعاد الحقيقية (ملم) حسب مقياس الصفحة",
+    "at paper size in millimetres – set the scale first (Measure tab) to get real sizes":
+        "بأبعاد الورقة بالملم – اضبط المقياس أولاً (تبويب القياس) للحصول على الأبعاد الحقيقية",
     "Hide layer": "إخفاء الطبقة", "Nothing selected": "لا يوجد تحديد", "Back to text selection": "رجوع لتحديد النص",
     "Delete everything on the layer": "حذف كل محتوى الطبقة", "on all pages? (You can undo this.)": "في كل الصفحات؟ (يمكن التراجع)",
     "Delete layer…": "حذف الطبقة…", "Size and position": "الحجم والموقع", "From left": "من اليسار", "From top": "من الأعلى",

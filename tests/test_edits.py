@@ -65,6 +65,44 @@ class Edits(unittest.TestCase):
         self.assertEqual(vectors._num(-1e-9), "0")
 
 
+class Exports(unittest.TestCase):
+    def test_dxf_keeps_layers_and_real_size(self):
+        import ezdxf
+        import cad_export
+        from ezdxf import bbox
+        d = pymupdf.open()
+        pg = d.new_page()
+        ocg = d.add_ocg("A-WALL")
+        sh = pg.new_shape()
+        sh.draw_rect(pymupdf.Rect(100, 100, 100 + 72 / 25.4 * 90, 200))    # 90 mm on paper
+        sh.finish(color=(0, 0, 0), width=1, oc=ocg)
+        sh.commit()
+        pg.insert_text((100, 300), "ROOM", fontsize=12)
+        f = os.path.join(tempfile.mkdtemp(), "t.dxf")
+        n = cad_export.export_dxf(d, [0], f, lambda p: 25.4 / 72 * 50)     # 1:50
+        self.assertEqual(n["texts"], 1)
+        x = ezdxf.readfile(f)
+        walls = x.modelspace().query('*[layer=="A-WALL"]')
+        self.assertEqual(len(walls), 1)
+        self.assertAlmostEqual(bbox.extents(walls).size.x, 4500, delta=1)    # 90 mm x 50 = 4.5 m
+
+    def test_excel_has_totals(self):
+        import takeoff
+        from openpyxl import load_workbook
+        mk = [{"page": 0, "type": "Measure len", "count": None, "content": "", "meas": {"kind": "len", "value": 2500.0},
+               "rect": None},
+              {"page": 1, "type": "Count: Door", "count": "Door", "content": "Door #1", "meas": None, "rect": None},
+              {"page": 1, "type": "Square", "count": None, "content": "check slab", "meas": None, "rect": None,
+               "date": "D:20261210103000"}]
+        f = os.path.join(tempfile.mkdtemp(), "t.xlsx")
+        takeoff.export_xlsx(mk, "m", f, "a.pdf")
+        wb = load_workbook(f)
+        s = wb["Summary"]
+        self.assertEqual(s["B5"].value, 2.5)
+        self.assertEqual(s["A9"].value, "Door")
+        self.assertEqual(wb["Comments"]["C2"].value, "check slab")
+
+
 class Viewer(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
