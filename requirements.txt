@@ -2,3 +2,5 @@
 PySide6-Essentials==6.12.1
 PyMuPDF==2.2
 pdf2docx==0.5.13
+ezdxf==1.4.5
+openpyxl==3.1.5

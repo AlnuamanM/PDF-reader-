@@ -383,8 +383,12 @@ class MarkupsPanel(Panel):
         d.clicked.connect(self._delete)
         c = QPushButton("Export CSV…")
         c.clicked.connect(self.export_csv)
+        x = QPushButton("Excel…")
+        x.setToolTip("Measurements, counts and comments as an Excel workbook")
+        x.clicked.connect(lambda: self.window().export_takeoff())
         row.addWidget(d)
         row.addWidget(c)
+        row.addWidget(x)
         lay.addLayout(row)
         self.items = []
 
